@@ -80,6 +80,9 @@ class HQTest(unittest.TestCase):
         self.c.call(f"/api/agency/steps/{prj['steps'][0]['id']}", {"state": "done"})
         _, prj = self.c.call(f"/api/agency/projects/{r['projects'][0]}")
         self.assertEqual([s["state"] for s in prj["steps"][:2]], ["done", "now"])
+        # double tap on an already-done step must not advance the project again
+        self.assertEqual(self.c.call(f"/api/agency/steps/{prj['steps'][0]['id']}", {"state": "done"})[0], 400)
+        self.assertEqual(self.c.call(f"/api/agency/projects/{r['projects'][0]}")[1]["steps"][1]["state"], "now")
         code, r2 = self.c.call("/api/agency/orders", {"client_id": cl["id"], "lines": [{"sid": "reel", "qty": 4}, {"sid": "audit", "qty": 1}]})
         self.assertEqual(r2["total"], 4 * 2499 + 4999)
 
@@ -106,11 +109,21 @@ class HQTest(unittest.TestCase):
         th.start()
         time.sleep(3.5)
         self.assertEqual(hq.q1("SELECT status FROM actions WHERE id=?", b["id"])["status"], "pending")
-        self.c.call("/api/autopilot", {"stopped": False})
-        time.sleep(3.5)
-        stop.set()
-        self.assertEqual(hq.q1("SELECT status FROM actions WHERE id=?", b["id"])["status"], "executed")
-        self.c.call("/api/autopilot", {"module": "ge", "mode": "assist"})
+        try:
+            # resume: the held action gets a FRESH cancel window (must not fire at once)
+            self.c.call("/api/autopilot", {"stopped": False})
+            time.sleep(3.5)
+            row = hq.q1("SELECT status, run_at FROM actions WHERE id=?", b["id"])
+            self.assertEqual(row["status"], "pending")
+            self.assertGreater(row["run_at"], time.time() + 30)
+            # once that window passes it runs
+            hq.ex("UPDATE actions SET run_at=? WHERE id=?", time.time() - 1, b["id"])
+            time.sleep(3.5)
+            self.assertEqual(hq.q1("SELECT status FROM actions WHERE id=?", b["id"])["status"], "executed")
+        finally:
+            stop.set()
+            self.c.call("/api/autopilot", {"stopped": False})
+            self.c.call("/api/autopilot", {"module": "ge", "mode": "assist"})
 
     def test_workspace_isolation(self):
         other = Client(self.base)

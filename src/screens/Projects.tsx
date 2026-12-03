@@ -1,102 +1,186 @@
 import { useState } from "react";
-import { Link, useSearchParams } from "react-router";
+import { Link, useNavigate, useParams } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, inr, WHO, type Client, type Project, type Who } from "../api";
+import { api, WHO, type Client, type Project, type Who } from "../api";
 import { useHq } from "../App";
-import { StudioPanel, WorkerKpi } from "./Studio";
+import { Empty, Icon, Sheet, useIsDesktop } from "../ui";
+import { StudioPanel } from "./Studio";
 
 const STATE_ICON = { done: "✓", now: "●", wait: "…", todo: "" } as const;
+type Filter = "active" | "you" | "done" | "clients";
 
-function AddClient({ onDone }: { onDone: () => void }) {
+export function AddClient({ open, onClose, onCreated }: { open: boolean; onClose: () => void; onCreated?: (id: number) => void }) {
   const { toast } = useHq();
-  const [f, setF] = useState({ name: "", industry: "", website: "", location: "", notes: "" });
-  const add = useMutation({ mutationFn: () => api("/agency/clients", f), onSuccess: () => { toast("Client added"); onDone(); }, onError: (e: Error) => toast(e.message) });
-  const inp = (k: keyof typeof f, ph: string) => <input className="inp" placeholder={ph} value={f[k]} onChange={(e) => setF({ ...f, [k]: e.target.value })} style={{ marginBottom: 6 }} />;
+  const qc = useQueryClient();
+  const blank = { name: "", industry: "", website: "", location: "", notes: "" };
+  const [f, setF] = useState(blank);
+  const add = useMutation({
+    mutationFn: () => api<{ id: number }>("/agency/clients", f),
+    onSuccess: (r) => { toast("Client added"); setF(blank); qc.invalidateQueries(); onCreated?.(r.id); onClose(); },
+    onError: (e: Error) => toast(e.message),
+  });
+  const fld = (k: keyof typeof blank, label: string, ph: string, type = "text") => (
+    <label className="field" style={{ display: "block" }}><span className="lbl">{label}</span>
+      <input className="inp" type={type} placeholder={ph} value={f[k]} onChange={(e) => setF({ ...f, [k]: e.target.value })} /></label>
+  );
   return (
-    <div style={{ padding: "6px 8px 10px" }}>
-      {inp("name", "Business name *")}{inp("industry", "Industry (dental, real estate, HRMS…)")}{inp("website", "Website")}{inp("location", "City / region")}
-      <button className="btn pri" disabled={!f.name || add.isPending} onClick={() => add.mutate()}>Save client</button>
+    <Sheet open={open} onClose={onClose} title="New client">
+      {fld("name", "Business name *", "Smile Dental Clinic")}
+      {fld("industry", "Industry", "Dental, real estate, HRMS…")}
+      {fld("website", "Website", "https://…", "url")}
+      {fld("location", "City / region", "Pune, 8 km radius")}
+      <button className="btn pri block" style={{ marginTop: 16 }} disabled={!f.name.trim() || add.isPending} onClick={() => add.mutate()}>Save client</button>
+    </Sheet>
+  );
+}
+
+function ProjectRow({ x, on }: { x: Project; on: boolean }) {
+  const d = x.steps.filter((s) => s.state === "done").length, now = x.steps.find((s) => s.state === "now");
+  const pct = x.steps.length ? (100 * d) / x.steps.length : 0;
+  return (
+    <Link to={`/projects/${x.id}`} className={`item prj ${on ? "on" : ""}`}>
+      <div className="grow">
+        <div className="row" style={{ gap: 8 }}><span className="t grow ellipsis">{x.title}</span>{x.status === "done" && <span className="pill ok">done</span>}</div>
+        <span className="s ellipsis">{x.client}{x.location ? ` · ${x.location}` : ""}</span>
+        <div className="pbar"><i style={{ width: `${pct}%` }} /></div>
+        {now && <span className="s">Now: {now.name} · <span className="who" style={{ color: WHO[now.who].c }}>{WHO[now.who].l}</span></span>}
+      </div>
+      <span className="chev">›</span>
+    </Link>
+  );
+}
+
+function Detail({ p }: { p: Project }) {
+  const { toast, ask } = useHq();
+  const qc = useQueryClient();
+  const step = useMutation({
+    mutationFn: (id: number) => api(`/agency/steps/${id}`, { state: "done" }),
+    onSuccess: async () => { await qc.invalidateQueries(); toast("Step done"); },
+    onError: (e: Error) => toast(e.message),
+  });
+  const done = p.steps.filter((s) => s.state === "done").length;
+  const pct = p.steps.length ? (100 * done) / p.steps.length : 0;
+  const now = p.steps.find((s) => s.state === "now");
+  const markNow = async () => {
+    if (!now) return;
+    if (now.who !== "you" && !(await ask({ title: `Mark “${now.name}” done yourself?`, body: `This step belongs to ${WHO[now.who].l}. Only mark it done if it is really finished.`, ok: "Mark done" }))) return;
+    step.mutate(now.id);
+  };
+  return (
+    <div className="stack">
+      <div className="card hero">
+        <h2>{p.title}</h2>
+        <div className="meta">{p.client}{p.location ? ` · ${p.location}` : ""} · started {p.created.slice(0, 10)}</div>
+        <div className="row" style={{ marginTop: 12 }}>
+          <div className="pbar grow"><i style={{ width: `${pct}%` }} /></div>
+          <span className="sm b">{done}/{p.steps.length}</span>
+        </div>
+        {now ? (
+          <div className="now">
+            <div className="l">NOW · <span style={{ color: WHO[now.who].c }}>{WHO[now.who].l.toUpperCase()}</span></div>
+            <div className="n">{now.name}</div>
+            {now.note && <div className="muted sm">{now.note}</div>}
+            <button className={`btn block ${now.who === "you" ? "pri" : ""}`} style={{ marginTop: 12 }} disabled={step.isPending} onClick={markNow}>
+              {now.who === "you" ? `Done: ${now.name}` : "Mark done manually"}</button>
+          </div>
+        ) : <div className="now"><div className="n">✓ All steps done</div></div>}
+      </div>
+
+      <div className="card">
+        <div className="row wrap" style={{ marginBottom: 6 }}><b className="grow">Steps</b>
+          <div className="legend">{(Object.keys(WHO) as Who[]).map((k) => <span key={k}><i style={{ background: WHO[k].c }} />{WHO[k].l}</span>)}</div></div>
+        <div className="tl">
+          {p.steps.map((s) => (
+            <div key={s.id} className={`st is-${s.state}`}>
+              <span className="sd" style={{ borderColor: WHO[s.who].c, background: s.state === "done" ? WHO[s.who].c : undefined }}>{STATE_ICON[s.state]}</span>
+              <div className="grow"><b>{s.name}</b><small style={{ color: WHO[s.who].c }}>{WHO[s.who].l}{s.note ? <span className="muted"> · {s.note}</span> : null}</small></div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {p.steps.some((s) => s.who === "pc") && <StudioPanel key={p.id} p={p} />}
     </div>
   );
 }
 
 export default function Projects() {
-  const { toast } = useHq();
-  const qc = useQueryClient();
-  const [sp, setSp] = useSearchParams();
+  const { id } = useParams();
+  const desktop = useIsDesktop();
+  const nav = useNavigate();
+  const [filter, setFilter] = useState<Filter>("active");
+  const [client, setClient] = useState<number | null>(null);
   const [adding, setAdding] = useState(false);
   const projects = useQuery<Project[]>({ queryKey: ["projects"], queryFn: () => api("/agency/projects") });
   const clients = useQuery<Client[]>({ queryKey: ["clients"], queryFn: () => api("/agency/clients") });
-  const step = useMutation({
-    mutationFn: (b: { id: number; state: string }) => api(`/agency/steps/${b.id}`, { state: b.state }),
-    onSuccess: () => { qc.invalidateQueries(); toast("Step updated"); },
-  });
   const list = projects.data ?? [];
-  const active = list.filter((p) => p.status === "active");
-  const curId = Number(sp.get("p")) || active[0]?.id || list[0]?.id;
-  const p = list.find((x) => x.id === curId);
-  const waitingYou = active.filter((x) => x.steps.some((s) => s.state === "now" && s.who === "you")).length;
-  const retainers = (clients.data ?? []).reduce((a, c) => a + (c.order_total || 0), 0);
+  const byId = id ? list.find((x) => x.id === Number(id)) : undefined;
+
+  if (id && !desktop) {
+    const sel = byId;
+    if (projects.isLoading) return <div className="muted">Loading…</div>;
+    return sel ? <Detail p={sel} /> : <Empty title="Project not found"><button className="btn sm" style={{ marginTop: 10 }} onClick={() => nav("/projects")}>All projects</button></Empty>;
+  }
+
+  const waiting = (x: Project) => x.status === "active" && x.steps.some((s) => s.state === "now" && s.who === "you");
+  const shown = list.filter((x) => (client ? x.client_id === client : true)).filter((x) =>
+    filter === "active" ? x.status === "active" : filter === "you" ? waiting(x) : filter === "done" ? x.status === "done" : true)
+    .sort((a, b) => Number(waiting(b)) - Number(waiting(a)));
+  const counts = { active: list.filter((x) => x.status === "active").length, you: list.filter(waiting).length };
+  const sel = byId ?? (desktop ? shown[0] ?? list[0] : undefined);
+
+  const listCol = (
+    <div>
+      <div className="row" style={{ marginBottom: 10, gap: 8 }}>
+        <button className={`btn sm ${filter === "clients" ? "pri" : ""}`} onClick={() => setFilter(filter === "clients" ? "active" : "clients")}>
+          <Icon name="user" /> Clients {clients.data?.length ? clients.data.length : ""}</button>
+        <span className="grow" />
+        <Link className="btn sm" to="/sell">+ New order</Link>
+      </div>
+      {filter !== "clients" && <div className="seg" style={{ marginBottom: 12 }}>
+        <button className={filter === "active" ? "on" : ""} onClick={() => setFilter("active")}>Active {counts.active || ""}</button>
+        <button className={filter === "you" ? "on" : ""} onClick={() => setFilter("you")}>For you {counts.you || ""}</button>
+        <button className={filter === "done" ? "on" : ""} onClick={() => setFilter("done")}>Done</button>
+      </div>}
+      {client && filter !== "clients" && (
+        <div className="row" style={{ marginBottom: 10 }}><span className="pill lime">{clients.data?.find((c) => c.id === client)?.name}</span>
+          <button className="btn sm ghost" onClick={() => setClient(null)}>Clear filter</button></div>
+      )}
+      {filter === "clients" ? (
+        <>
+          <div className="list">
+            {(clients.data ?? []).map((c) => (
+              <button key={c.id} className="item" onClick={() => { setClient(c.id); setFilter("active"); }}>
+                <div className="ico">{c.name.slice(0, 1)}</div>
+                <div className="grow"><span className="t ellipsis">{c.name}</span><span className="s ellipsis">{[c.industry, c.location].filter(Boolean).join(" · ") || "—"}</span></div>
+                <span className="pill">{c.active_projects} active</span>
+              </button>
+            ))}
+            {!clients.data?.length && <div className="item"><span className="muted sm">No clients yet.</span></div>}
+          </div>
+          <button className="btn block" style={{ marginTop: 12 }} onClick={() => setAdding(true)}>+ Add client</button>
+        </>
+      ) : shown.length ? (
+        <div className="list">{shown.map((x) => <ProjectRow key={x.id} x={x} on={!!sel && sel.id === x.id && desktop} />)}</div>
+      ) : (
+        <Empty title={filter === "you" ? "Nothing waiting on you" : filter === "done" ? "No finished projects yet" : "No active projects"}>
+          {filter === "active" && <>Add a client, then sell a package or single jobs.
+            <div className="row" style={{ justifyContent: "center", marginTop: 12 }}>
+              <button className="btn sm" onClick={() => setAdding(true)}>+ Client</button><Link className="btn sm pri" to="/sell">Sell</Link></div></>}
+        </Empty>
+      )}
+    </div>
+  );
 
   return (
     <>
-      <div className="grid g4">
-        <div className="card kpi"><b>{clients.data?.length ?? 0}</b><small>Clients</small></div>
-        <div className="card kpi"><b>{inr(retainers) === "Quote" ? "₹0" : inr(retainers)}</b><small>Active order value</small></div>
-        <div className="card kpi"><b>{active.length}</b><small>Active projects · {waitingYou} waiting on you</small></div>
-        <WorkerKpi />
-      </div>
-
-      <div className="split" style={{ marginTop: 16, gridTemplateColumns: "minmax(0,1fr) minmax(0,1.5fr)" }}>
-        <div>
-          <div className="card" style={{ padding: 8 }}>
-            <div className="ch" style={{ padding: "6px 8px 0" }}>PROJECTS<Link className="btn r" to="/services">+ New order</Link></div>
-            {list.map((x) => {
-              const d = x.steps.filter((s) => s.state === "done").length, now = x.steps.find((s) => s.state === "now");
-              return (
-                <div key={x.id} className={`prj ${x.id === curId ? "on" : ""}`} onClick={() => setSp({ p: String(x.id) })}>
-                  <div style={{ display: "flex", gap: 8, alignItems: "center" }}><b style={{ flex: 1 }}>{x.title}</b>{x.status === "done" && <span className="pill ok">done</span>}</div>
-                  <small>{x.client}</small>
-                  <div className="pbar"><i style={{ width: `${(100 * d) / x.steps.length}%` }} /></div>
-                  {now && <small>Now: {now.name} · <span style={{ color: WHO[now.who].c, fontWeight: 700 }}>{WHO[now.who].l}</span></small>}
-                </div>
-              );
-            })}
-            {!list.length && <p className="muted sm" style={{ padding: 8 }}>No projects yet. Add a client, then sell a package or single jobs in Services.</p>}
-          </div>
-
-          <div className="card" style={{ marginTop: 12, padding: 8 }}>
-            <div className="ch" style={{ padding: "6px 8px 0" }}>CLIENTS<button className="btn r" onClick={() => setAdding(!adding)}>{adding ? "Close" : "+ Add"}</button></div>
-            {adding && <AddClient onDone={() => { setAdding(false); qc.invalidateQueries({ queryKey: ["clients"] }); }} />}
-            <table className="t"><tbody>{(clients.data ?? []).map((c) => (
-              <tr key={c.id}><td><b>{c.name}</b><div className="muted sm">{[c.industry, c.location].filter(Boolean).join(" · ")}</div></td>
-                <td className="sm">{c.active_projects} active</td><td><span className={`pill ${c.status === "active" ? "ok" : ""}`}>{c.status}</span></td></tr>
-            ))}</tbody></table>
-          </div>
+      {desktop ? (
+        <div className="cols list-detail">
+          <div>{listCol}</div>
+          <div>{sel ? <Detail p={sel} /> : <Empty title="Pick a project" />}</div>
         </div>
-
-        <div>
-          {p ? (
-            <div className="card">
-              <h2 style={{ margin: 0, fontSize: 19 }}>{p.title}</h2>
-              <div className="muted sm">{p.client}{p.location ? ` · ${p.location}` : ""} · {p.steps.filter((s) => s.state === "done").length}/{p.steps.length} steps · started {p.created.slice(0, 10)}</div>
-              <div className="legend">{(Object.keys(WHO) as Who[]).map((k) => <span key={k}><i style={{ background: WHO[k].c }} />{WHO[k].l}</span>)}</div>
-              <div className="steps">
-                {p.steps.map((s) => (
-                  <div key={s.id} className={`stp ${s.state}`}>
-                    <span className="sd" style={{ borderColor: WHO[s.who].c, background: s.state === "done" ? WHO[s.who].c : undefined }}>{STATE_ICON[s.state]}</span>
-                    <div style={{ flex: 1, minWidth: 0 }}><b>{s.name}</b>{s.note && <small>{s.note}</small>}</div>
-                    <span className="who" style={{ color: WHO[s.who].c }}>{WHO[s.who].l}</span>
-                    {s.state === "now" && <button className="btn pri" disabled={step.isPending} onClick={() => step.mutate({ id: s.id, state: "done" })}>Mark done</button>}
-                  </div>
-                ))}
-              </div>
-              <p className="muted sm" style={{ margin: "12px 0 0" }}>Auto steps will run by themselves once each engine is connected (Growth Engine first). For now you mark steps done.</p>
-            </div>
-          ) : <div className="card muted">Pick a project.</div>}
-          {p && <StudioPanel key={p.id} p={p} />}
-        </div>
-      </div>
+      ) : listCol}
+      <AddClient open={adding} onClose={() => setAdding(false)} />
     </>
   );
 }

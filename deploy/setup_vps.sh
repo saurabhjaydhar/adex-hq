@@ -36,7 +36,7 @@ fi
 
 chown -R adexhq:adexhq "$BASE"
 chmod 700 "$BASE/data" "$BASE/backups"
-sudo -u adexhq env HQ_DB="$BASE/data/hq.sqlite" python3 "$BASE/app/server/hq.py" init
+sudo -u adexhq env TZ=Asia/Kolkata HQ_DB="$BASE/data/hq.sqlite" python3 "$BASE/app/server/hq.py" init
 
 for u in adexhq adexhq-ge adexhq-backup; do
   install -m 644 "$BASE/app/deploy/$u.service" "/etc/systemd/system/$u.service"

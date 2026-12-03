@@ -1,8 +1,8 @@
 {
   "_note": "Seed catalog for a new workspace. Prices are placeholders (Saurabh sets real ones). who: engine | you | client | pc",
   "modules": [
-    {"id": "ge", "name": "Growth Engine", "color": "#d7f25c", "sellable": 1, "owner_only": 0, "where": "PC"},
-    {"id": "adex", "name": "Agency (Adex)", "color": "#ff9f6b", "sellable": 1, "owner_only": 0, "where": "PC"},
+    {"id": "ge", "name": "Growth Engine", "color": "#d7f25c", "sellable": 1, "owner_only": 0, "where": "VPS"},
+    {"id": "adex", "name": "Agency (Adex)", "color": "#ff9f6b", "sellable": 1, "owner_only": 0, "where": "VPS"},
     {"id": "cp", "name": "Creator Pulse", "color": "#7aa7ff", "sellable": 1, "owner_only": 0, "where": "VPS"},
     {"id": "rs", "name": "Reel Studio", "color": "#f5b942", "sellable": 1, "owner_only": 0, "where": "PC"},
     {"id": "tmx", "name": "TraderMindX", "color": "#4ade80", "sellable": 0, "owner_only": 1, "where": "VPS"}

@@ -7,45 +7,39 @@ export interface JobsResp { jobs: Job[]; workers: Worker[]; kinds: Record<string
 export const useJobs = () => useQuery<JobsResp>({ queryKey: ["jobs"], queryFn: () => api("/agency/jobs"), refetchInterval: 4000 });
 
 const ST: Record<string, string> = { queued: "", running: "warn", done: "ok", failed: "bad", cancelled: "" };
-
-export function WorkerKpi() {
-  const j = useJobs();
-  const w = j.data?.workers?.[0];
-  const q = j.data?.jobs.filter((x) => x.status === "queued" || x.status === "running").length ?? 0;
-  return (
-    <div className="card kpi">
-      <b style={{ color: w?.online ? "var(--grn)" : "var(--mut)" }}>{w ? (w.online ? "PC online" : "PC offline") : "No worker"}</b>
-      <small>Studio Worker · {q} job{q === 1 ? "" : "s"} queued / running</small>
-    </div>
-  );
-}
+const SHORT: Record<string, string> = {
+  precheck: "Precheck", proofs: "Proofs", render_draft: "Draft render", render_final: "Final render", review_pack: "Review pack",
+};
 
 export function JobRow({ j }: { j: Job }) {
   const qc = useQueryClient();
-  const cancel = useMutation({ mutationFn: () => api(`/agency/jobs/${j.id}`, {}), onSuccess: () => qc.invalidateQueries({ queryKey: ["jobs"] }) });
+  const { toast } = useHq();
+  const cancel = useMutation({ mutationFn: () => api(`/agency/jobs/${j.id}`, {}), onSuccess: () => { qc.invalidateQueries({ queryKey: ["jobs"] }); toast("Job cancelled"); }, onError: (e: Error) => toast(e.message) });
   const r = j.result || {};
   return (
     <div className="job">
-      <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-        <b style={{ flex: 1 }}>{j.label}</b>
-        <span className={`pill ${ST[j.status]}`}>{j.status}</span>
-        {j.status === "queued" && <button className="btn sm2" onClick={() => cancel.mutate()}>Cancel</button>}
+      <div className="row">
+        <b className="grow">{SHORT[j.kind] ?? j.label}</b>
+        <span className={`pill ${ST[j.status]}`}>{j.status === "running" ? `${j.progress}%` : j.status}</span>
+        {j.status === "queued" && <button className="btn sm" onClick={() => cancel.mutate()}>Cancel</button>}
       </div>
-      {(j.status === "running" || j.status === "queued") && <div className="pbar"><i style={{ width: `${j.progress}%` }} /></div>}
-      {j.message && <small className="muted">{j.message}</small>}
-      <div className="links">
-        {r.sheet && <a href={r.sheet} target="_blank" rel="noopener"><img src={r.sheet} alt="proof sheet" className="thumb" /></a>}
-        {r.video && <a className="btn sm2" href={r.video} target="_blank" rel="noopener">▶ Final {r.version}</a>}
-        {r.draft && <a className="btn sm2" href={r.draft} target="_blank" rel="noopener">▶ Draft</a>}
-        {r.precheck && <a className="btn sm2" href={r.precheck} target="_blank" rel="noopener">precheck.json</a>}
-        {r.pack && <span className="muted sm">pack: {r.pack}</span>}
-      </div>
+      {(j.status === "running" || j.status === "queued") && <div className="pbar" style={{ marginTop: 8 }}><i style={{ width: `${Math.max(0, Math.min(100, j.progress || 0))}%` }} /></div>}
+      {j.message && j.message !== "done" && <span className="msg">{j.message}</span>}
+      {(r.sheet || r.video || r.draft || r.precheck || r.pack) && (
+        <div className="links">
+          {r.sheet && <a href={r.sheet} target="_blank" rel="noopener" style={{ width: "100%" }}><img src={r.sheet} alt="proof sheet" className="thumb" loading="lazy" /></a>}
+          {r.video && <a className="btn sm pri" href={r.video} target="_blank" rel="noopener">▶ Final {r.version}</a>}
+          {r.draft && <a className="btn sm" href={r.draft} target="_blank" rel="noopener">▶ Draft</a>}
+          {r.precheck && <a className="btn sm" href={r.precheck} target="_blank" rel="noopener">Precheck report</a>}
+          {r.pack && <span className="muted xs">Pack: {r.pack}</span>}
+        </div>
+      )}
     </div>
   );
 }
 
 export function StudioPanel({ p }: { p: Project }) {
-  const { toast, mod } = useHq();
+  const { toast, mod, ask } = useHq();
   const qc = useQueryClient();
   const j = useJobs();
   const [path, setPath] = useState(p.rs_path || "");
@@ -56,29 +50,33 @@ export function StudioPanel({ p }: { p: Project }) {
   });
   const queue = useMutation({
     mutationFn: (kind: string) => api(`/agency/projects/${p.id}/jobs`, { kind }),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ["jobs"] }); toast("Queued for the PC"); },
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ["jobs"] }); toast("Sent to the PC"); },
     onError: (e: Error) => toast(e.message),
   });
   if (!mod("rs")) return null;
   const mine = (j.data?.jobs ?? []).filter((x) => x.project_id === p.id);
   const online = j.data?.workers?.some((w) => w.online);
   return (
-    <div className="card" style={{ marginTop: 12 }}>
-      <div className="ch">REEL STUDIO ON THE PC<span className="r"><span className={`pill ${online ? "ok" : ""}`}>{online ? "PC online" : "PC offline — jobs wait"}</span></span></div>
+    <div className="card">
+      <div className="row" style={{ marginBottom: 4 }}>
+        <b className="grow">Reel Studio on the PC</b>
+        <span className={`pill ${online ? "ok" : ""}`}>{online ? "PC online" : "PC offline"}</span>
+      </div>
+      {!online && <p className="muted xs" style={{ margin: "2px 0 0" }}>Jobs wait until the Studio Worker runs on the PC.</p>}
       <label className="lbl">Project folder (inside C:\content-creation)</label>
-      <div style={{ display: "flex", gap: 8 }}>
-        <input className="inp" value={path} onChange={(e) => setPath(e.target.value)} placeholder="creator/adex/projects/2026-12-03_smile-dental-whitening" />
+      <div className="row">
+        <input className="inp" value={path} onChange={(e) => setPath(e.target.value)} placeholder="creator/adex/projects/2026-12-03_name" />
         <button className="btn" disabled={link.isPending || path === (p.rs_path || "")} onClick={() => link.mutate()}>Link</button>
       </div>
       {p.rs_path ? (
         <div className="jobbtns">
-          {Object.entries(j.data?.kinds ?? {}).map(([k, l]) => (
+          {Object.keys(j.data?.kinds ?? {}).map((k) => (
             <button key={k} className={`btn ${k === "proofs" ? "pri" : ""}`} disabled={queue.isPending}
-              onClick={() => (k !== "render_final" || confirm("Final render takes a while on the PC. Proofs looked clean?")) && queue.mutate(k)}>{l}</button>
+              onClick={async () => (k !== "render_final" || (await ask({ title: "Start the final render?", body: "Takes a while on the PC and writes a new versions/vN. Did the proofs look clean?", ok: "Start render" }))) && queue.mutate(k)}>{SHORT[k] ?? k}</button>
           ))}
         </div>
-      ) : <p className="muted sm">Link the Reel Studio folder to send jobs to the PC. When "Edit on PC" is marked done, proofs are queued by themselves; approving the proofs queues the final render, then the review pack.</p>}
-      {mine.length > 0 && <div style={{ marginTop: 10 }}>{mine.map((x) => <JobRow key={x.id} j={x} />)}</div>}
+      ) : <p className="muted sm" style={{ marginBottom: 0 }}>Link the folder to send jobs to the PC. When “Edit on PC” is marked done, proofs start by themselves; approving the proofs starts the final render, then the review pack.</p>}
+      {mine.length > 0 && <div style={{ marginTop: 8 }}>{mine.map((x) => <JobRow key={x.id} j={x} />)}</div>}
     </div>
   );
 }

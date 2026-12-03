@@ -1,88 +1,128 @@
 import { useMemo, useState } from "react";
-import { Link, useNavigate } from "react-router";
+import { useNavigate } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, inr, WHO, type Client, type Pack, type Service } from "../api";
 import { useHq } from "../App";
+import { Sec } from "../ui";
+import { AddClient } from "./Projects";
+
+const rupees = (n: number) => `₹${n.toLocaleString("en-IN")}`;
 
 export default function Services() {
-  const { toast } = useHq();
+  const { toast, ask } = useHq();
   const qc = useQueryClient();
   const nav = useNavigate();
   const cat = useQuery<{ services: Service[]; packages: Pack[] }>({ queryKey: ["catalog"], queryFn: () => api("/agency/catalog"), refetchInterval: false });
   const clients = useQuery<Client[]>({ queryKey: ["clients"], queryFn: () => api("/agency/clients") });
+  const [tab, setTab] = useState<"packages" | "single">("packages");
   const [qty, setQty] = useState<Record<string, number>>({});
   const [open, setOpen] = useState<string | null>(null);
   const [client, setClient] = useState<number>(0);
+  const [adding, setAdding] = useState(false);
   const services = cat.data?.services ?? [];
   const groups = useMemo(() => [...new Set(services.map((s) => s.grp))], [services]);
   const name = (sid: string) => services.find((s) => s.sid === sid)?.name ?? sid;
-  const total = services.reduce((a, s) => a + (qty[s.sid] || 0) * s.price, 0);
-  const quoteOnly = services.some((s) => s.price === 0 && qty[s.sid]);
+  const lines = services.filter((s) => qty[s.sid]);
+  const total = lines.reduce((a, s) => a + qty[s.sid] * s.price, 0);
+  const items = lines.reduce((a, s) => a + qty[s.sid], 0);
+  const quoteOnly = lines.some((s) => s.price === 0);
   const bump = (sid: string, d: number) => setQty((q) => ({ ...q, [sid]: Math.max(0, (q[sid] || 0) + d) }));
   const cid = client || clients.data?.[0]?.id || 0;
+  const cname = clients.data?.find((c) => c.id === cid)?.name;
   const order = useMutation({
-    mutationFn: (b: Record<string, unknown>) => api<{ projects: number[]; total: number }>("/agency/orders", { client_id: cid, ...b }),
-    onSuccess: (r) => { qc.invalidateQueries(); setQty({}); toast(`Order created · ${r.projects.length} projects`); nav(`/projects?p=${r.projects[0]}`); },
+    mutationFn: (b: Record<string, unknown>) => api<{ projects: number[]; total: number }>("/agency/orders", b),
+    onSuccess: (r) => { qc.invalidateQueries(); setQty({}); toast(`Order created · ${r.projects.length} project${r.projects.length === 1 ? "" : "s"}`); nav(`/projects/${r.projects[0]}`); },
     onError: (e: Error) => toast(e.message),
   });
-  if (!cat.data) return <div className="muted">Loading…</div>;
+  if (!cat.data) return cat.isError ? <div className="empty"><b>Can't load the catalog</b><button className="btn" style={{ marginTop: 10 }} onClick={() => cat.refetch()}>Retry</button></div> : <div className="muted">Loading…</div>;
+  const packs = [...cat.data.packages].sort((a, b) => b.popular - a.popular);
   const noClient = !clients.data?.length;
 
-  return (
+  const picker = (
+    <div className="who-bar">
+      <span className="muted sm nowrap">Selling to</span>
+      {noClient ? <span className="grow sm">no clients yet</span> :
+        <select className="inp grow" value={cid} onChange={(e) => setClient(+e.target.value)} aria-label="Client">
+          {clients.data!.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}</select>}
+      <button className="btn sm" onClick={() => setAdding(true)}>+ New</button>
+    </div>
+  );
+
+  const packages = (
     <>
-      <div className="ch" style={{ marginBottom: 10 }}>PACKAGES<span className="r muted sm">prices are placeholders · set real ones before selling</span></div>
-      <div className="grid pks">
-        {cat.data.packages.map((p) => (
-          <div key={p.pid} className="card pk" style={p.popular ? { borderColor: "var(--lime)" } : undefined}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}><b style={{ fontSize: 16, flex: 1 }}>{p.name}</b>{!!p.popular && <span className="pill lime">main</span>}</div>
+      <div className="carousel">
+        {packs.map((p) => (
+          <div key={p.pid} className={`card pk ${p.popular ? "main" : ""}`}>
+            <div className="row"><b className="grow" style={{ fontSize: 17 }}>{p.name}</b>{!!p.popular && <span className="pill lime">best value</span>}</div>
             <div className="muted sm">{p.tag}</div>
-            <div className="price">{inr(p.price)}<small> {p.billing}</small></div>
+            <div className="price">{inr(p.price)}</div><div className="bill">{p.billing}</div>
             <ul>{p.items.map(([sid, , label]) => <li key={sid}><span>{name(sid)}</span><b>{label}</b></li>)}</ul>
-            <button className={`btn ${p.popular ? "pri" : ""}`} style={{ width: "100%" }} disabled={noClient || order.isPending}
-              onClick={() => confirm(`Create order: ${p.name} for ${clients.data?.find((c) => c.id === cid)?.name}?`) && order.mutate({ package: p.pid })}>
-              Sell to selected client</button>
+            <button className={`btn block ${p.popular ? "pri" : ""}`} disabled={noClient || order.isPending}
+              onClick={async () => (await ask({ title: `Sell ${p.name}?`, body: `Creates an order for ${cname} and one project per service.`, ok: "Create order" })) && order.mutate({ client_id: cid, package: p.pid })}>
+              {noClient ? "Add a client first" : "Sell this package"}</button>
           </div>
         ))}
       </div>
+      <p className="muted xs" style={{ margin: "10px 2px 0" }}>Prices are placeholders — set real ones before selling. Ad spend is paid by the client.</p>
+    </>
+  );
 
-      <div className="split" style={{ marginTop: 18 }}>
-        <div className="card">
-          <div className="ch">SERVICES · SINGLE JOBS<span className="r muted sm">each has its own workflow</span></div>
-          {groups.map((g) => (
-            <div key={g}>
-              <div className="grp">{g}</div>
-              {services.filter((s) => s.grp === g).map((s) => (
-                <div key={s.sid}>
-                  <div className="svc">
-                    <button className="lnk" onClick={() => setOpen(open === s.sid ? null : s.sid)}>{open === s.sid ? "▾" : "▸"}</button>
-                    <div style={{ flex: 1, minWidth: 0 }}><b>{s.name}</b><small>{s.engine}</small></div>
-                    <span className="muted sm" style={{ width: 92, textAlign: "right" }}>{inr(s.price)}{s.price ? <><br /><small>{s.unit}</small></> : null}</span>
-                    <div className="stepper"><button onClick={() => bump(s.sid, -1)}>−</button><span>{qty[s.sid] || 0}</span><button onClick={() => bump(s.sid, 1)}>+</button></div>
-                  </div>
-                  {open === s.sid && <div className="flowline">{s.steps.map(([x, who], i) => <span key={x} style={{ color: WHO[who].c }}>{i + 1}. {x}</span>)}</div>}
-                </div>
-              ))}
+  const single = (
+    <div className="list" style={{ paddingBottom: 4 }}>
+      {groups.map((g) => (
+        <div key={g}>
+          <div className="grp">{g}</div>
+          {services.filter((s) => s.grp === g).map((s) => (
+            <div key={s.sid}>
+              <div className="svc">
+                <button className="grow" style={{ border: 0, background: "none", textAlign: "left", padding: 0, font: "inherit", color: "inherit" }}
+                  onClick={() => setOpen(open === s.sid ? null : s.sid)} aria-expanded={open === s.sid}>
+                  <div className="t">{s.name} <span className="muted xs">{open === s.sid ? "▴" : "▾"}</span></div>
+                  <div className="s">{s.price ? `${rupees(s.price)} · ${s.unit}` : "on quote"}</div>
+                </button>
+                <div className="stepper">
+                  <button onClick={() => bump(s.sid, -1)} aria-label={`less ${s.name}`}>−</button><span>{qty[s.sid] || 0}</span>
+                  <button onClick={() => bump(s.sid, 1)} aria-label={`more ${s.name}`}>+</button></div>
+              </div>
+              {open === s.sid && <div className="flow">{s.steps.map(([x, who], i) => <span key={x} style={{ color: WHO[who].c }}>{i + 1}. {x}</span>)}</div>}
             </div>
           ))}
         </div>
+      ))}
+    </div>
+  );
 
-        <div className="card" style={{ position: "sticky", top: 76 }}>
-          <div className="ch">QUOTE → ORDER</div>
-          <label className="lbl">Client</label>
-          {noClient ? <p className="sm">No clients yet. <Link to="/projects">Add a client first →</Link></p> :
-            <select className="btn" style={{ width: "100%", textAlign: "left" }} value={cid} onChange={(e) => setClient(+e.target.value)}>
-              {clients.data!.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}</select>}
-          <div style={{ margin: "12px 0" }}>
-            {services.filter((s) => qty[s.sid]).map((s) => <div key={s.sid} className="qrow"><span>{s.name} × {qty[s.sid]}</span><b>{s.price ? inr(s.price * qty[s.sid]) : "quote"}</b></div>)}
-            {!Object.values(qty).some(Boolean) && <p className="muted sm">Add services with +</p>}
-          </div>
-          <div className="qrow tot"><span>Total {quoteOnly && <small className="muted">(+ build quote)</small>}</span><b>₹{total.toLocaleString("en-IN")}</b></div>
-          <div className="qrow"><span className="muted sm">GST 18 %</span><span className="muted sm">₹{Math.round(total * 0.18).toLocaleString("en-IN")}</span></div>
-          <button className="btn pri" style={{ width: "100%", marginTop: 14 }} disabled={noClient || !Object.values(qty).some(Boolean) || order.isPending}
-            onClick={() => order.mutate({ lines: Object.entries(qty).filter(([, n]) => n).map(([sid, n]) => ({ sid, qty: n })) })}>Create order + projects</button>
-          <p className="muted sm" style={{ margin: "12px 0 0" }}>One project per service, each with its workflow. Sending quotes / payment links to clients comes with billing (later). Ad spend is paid by the client, separate from fees.</p>
-        </div>
+  const cart = items > 0 && (
+    <div className="cartbar">
+      <div className="sum grow">
+        <b>{rupees(total)}{quoteOnly ? " + quote" : ""}</b>
+        <small className="ellipsis" style={{ display: "block" }}>{items} item{items === 1 ? "" : "s"} · + GST {rupees(Math.round(total * 0.18))}</small>
       </div>
+      {noClient ? <button className="btn pri" onClick={() => setAdding(true)}>Add client</button> : <button className="btn pri" disabled={order.isPending}
+        onClick={async () => (await ask({ title: "Create order?", body: `${items} item${items === 1 ? "" : "s"} for ${cname} · ${rupees(total)} + GST`, ok: "Create order" }))
+          && order.mutate({ client_id: cid, lines: lines.map((s) => ({ sid: s.sid, qty: qty[s.sid] })) })}>Create order</button>}
+      <button className="iconbtn desktop-hide" onClick={async () => (await ask({ title: "Clear the order?", ok: "Clear", danger: true })) && setQty({})} aria-label="Clear order">✕</button>
+    </div>
+  );
+
+  return (
+    <>
+      {picker}
+      <div className="seg" style={{ marginBottom: 14 }}>
+        <button className={tab === "packages" ? "on" : ""} onClick={() => setTab("packages")}>Packages</button>
+        <button className={tab === "single" ? "on" : ""} onClick={() => setTab("single")}>Single jobs{items ? ` · ${items}` : ""}</button>
+      </div>
+      {tab === "packages" ? packages : (
+        <div className="cols">
+          <div>{single}</div>
+          <div className="mobile-hide">{cart || <div className="card muted sm">Add services with + to build an order.<br />One project per service, each with its own workflow.</div>}</div>
+        </div>
+      )}
+      {tab === "single" && <div className="desktop-hide">{cart}</div>}
+      {tab === "single" && items > 0 && <div className="desktop-hide" style={{ height: 76 }} />}
+      <Sec>How it works</Sec>
+      <p className="muted sm" style={{ margin: "0 2px" }}>Order → one project per service with its steps (Auto / You / Client / PC). Quotes and payment links to clients come with billing later.</p>
+      <AddClient open={adding} onClose={() => setAdding(false)} onCreated={(id) => setClient(id)} />
     </>
   );
 }

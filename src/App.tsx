@@ -1,115 +1,149 @@
-import { createContext, useContext, useState } from "react";
-import { NavLink, Route, Routes, useLocation, useParams } from "react-router";
+import { createContext, useContext, useEffect, useRef, useState } from "react";
+import { Navigate, NavLink, Route, Routes, useLocation, useNavigate, useParams } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, ApiError, type Autopilot as AP, type Me, type Module } from "./api";
+import { api, ApiError, type Autopilot as AP, type Me, type Module, type Tower as T } from "./api";
 import { MODULE_INFO } from "./modules";
+import { Icon, useConfirm } from "./ui";
 import Tower from "./screens/Tower";
 import Autopilot from "./screens/Autopilot";
 import GrowthEngine from "./screens/GrowthEngine";
 import Services from "./screens/Services";
 import Projects from "./screens/Projects";
+import More from "./screens/More";
 import Login from "./screens/Login";
 
-interface Hq { me: Me; ap?: AP; toast: (t: string) => void; mod: (id: string) => Module | undefined }
+interface Hq { me: Me; ap?: AP; toast: (t: string) => void; mod: (id: string) => Module | undefined; ask: ReturnType<typeof useConfirm>[1] }
 const Ctx = createContext<Hq>(null!);
 export const useHq = () => useContext(Ctx);
 
-const TITLES: Record<string, string> = {
-  "/": "Control tower", "/autopilot": "Autopilot", "/ge": "Growth Engine", "/projects": "Projects & clients", "/services": "Services & packages",
-};
+const TABS = [
+  { to: "/", end: true, icon: "home", label: "Home" },
+  { to: "/projects", icon: "projects", label: "Projects" },
+  { to: "/sell", icon: "sell", label: "Sell" },
+  { to: "/ge", icon: "growth", label: "Growth" },
+  { to: "/more", icon: "more", label: "More" },
+];
+
+function title(path: string, mod: (id: string) => Module | undefined) {
+  if (path === "/") return "Home";
+  if (path.startsWith("/projects/")) return "Project";
+  if (path.startsWith("/projects")) return "Projects";
+  if (path.startsWith("/sell")) return "Sell";
+  if (path.startsWith("/ge/")) return "Growth Engine";
+  if (path.startsWith("/ge")) return "Growth Engine";
+  if (path.startsWith("/autopilot")) return "Autopilot";
+  if (path.startsWith("/more")) return "More";
+  if (path.startsWith("/m/")) return mod(path.split("/")[2])?.name ?? "Module";
+  return "Adex HQ";
+}
 
 function Soon() {
   const { id } = useParams();
   const { mod } = useHq();
-  return <div className="card"><b>{mod(id || "")?.name}</b><p className="muted">This module's screen comes in the next milestone. Its autopilot mode and pause already work in Autopilot.</p></div>;
+  return <div className="card"><b>{mod(id || "")?.name}</b><p className="muted sm">This module's screen comes in a later milestone. Its autopilot mode and pause already work in Autopilot.</p></div>;
 }
 
 export default function App() {
   const qc = useQueryClient();
+  const nav = useNavigate();
+  const loc = useLocation();
   const me = useQuery<Me>({ queryKey: ["me"], queryFn: () => api("/me"), retry: false, refetchInterval: false });
   const ap = useQuery<AP>({ queryKey: ["autopilot"], queryFn: () => api("/autopilot"), enabled: me.isSuccess });
+  const tw = useQuery<T>({ queryKey: ["tower"], queryFn: () => api("/tower"), enabled: me.isSuccess, refetchInterval: 5000 });
   const [msg, setMsg] = useState("");
-  const loc = useLocation();
-  const toast = (t: string) => { setMsg(t); window.setTimeout(() => setMsg(""), 2600); };
+  useEffect(() => { window.scrollTo(0, 0); }, [loc.pathname]);
+  const tmr = useRef(0);
+  const toast = (t: string) => { setMsg(t); window.clearTimeout(tmr.current); tmr.current = window.setTimeout(() => setMsg(""), 2800); };
+  const [confirmEl, ask, cancelAsk] = useConfirm();
   const stopAll = useMutation({
     mutationFn: (stopped: boolean) => api("/autopilot", { stopped }),
     onSuccess: (_d, stopped) => { qc.invalidateQueries(); toast(stopped ? "Everything stopped. Nothing runs until you resume." : "Autopilot resumed"); },
+    onError: (e: Error) => toast(e.message),
   });
-  const logout = useMutation({ mutationFn: () => api("/logout", {}), onSuccess: () => qc.invalidateQueries({ queryKey: ["me"] }) });
 
   if (me.isLoading) return <div className="login muted">Loading…</div>;
-  if (me.error instanceof ApiError && me.error.status === 401) return <Login onDone={() => qc.invalidateQueries({ queryKey: ["me"] })} />;
-  if (me.error) return <div className="login"><div className="card"><b>HQ core is not reachable</b><p className="muted">Start it: <code>python server/hq.py serve --dev</code></p></div></div>;
+  if (me.error instanceof ApiError && me.error.status === 401) { cancelAsk(); return <Login onDone={() => qc.invalidateQueries({ queryKey: ["me"] })} />; }
+  if (me.error && !me.data) return <div className="login"><div className="card"><b>HQ is not reachable</b><p className="muted sm">Check your connection and reload.</p></div></div>;
   const m = me.data!;
   const mod = (id: string) => m.modules.find((x) => x.id === id);
   const stopped = !!ap.data?.stopped;
   const autoCount = m.modules.filter((x) => ap.data?.modules?.[x.id]?.mode === "autopilot" && !ap.data?.modules?.[x.id]?.paused).length;
-  const groups: [string, Module[]][] = [
-    ["MODULES", m.modules.filter((x) => !x.owner_only && x.id !== "adex")],
-    ["OWNER ONLY", m.modules.filter((x) => x.owner_only)],
-  ];
+  const needs = tw.data?.needs.length ?? 0;
+  const depth = loc.pathname.split("/").filter(Boolean).length;
+  const isDetail = depth >= 2 || loc.pathname.startsWith("/autopilot") || loc.pathname.startsWith("/m/");
+  const toggleStop = async () => {
+    if (!stopped && !(await ask({ title: "Stop everything?", body: "Every module and PC job stops. Queued actions wait until you resume.", ok: "■ Stop all", danger: true }))) return;
+    const held = tw.data?.pending.length ?? 0;
+    if (stopped && held && !(await ask({ title: "Resume autopilot?", body: `${held} queued action${held === 1 ? "" : "s"} get a fresh ${ap.data?.cancel_window_min ?? 15}-minute cancel window, then run.`, ok: "▶ Resume" }))) return;
+    stopAll.mutate(!stopped);
+  };
+  const seg1 = loc.pathname.split("/")[1];
+  const goBack = () => (loc.key !== "default" ? nav(-1) : nav(["autopilot", "m"].includes(seg1) ? "/more" : `/${seg1}`));
 
   return (
-    <Ctx.Provider value={{ me: m, ap: ap.data, toast, mod }}>
+    <Ctx.Provider value={{ me: m, ap: ap.data, toast, mod, ask }}>
       <div className="shell">
-        <nav className="nav">
-          <div className="brand"><i>A</i><div><b>Adex HQ</b><small>one place, everything</small></div></div>
-          <NavLink to="/" end className="nl"><span className="ic">◉</span>Control tower</NavLink>
-          <NavLink to="/autopilot" className="nl"><span className="ic">⚙</span>Autopilot</NavLink>
-          {mod("adex") && <>
-            <div className="navh">AGENCY</div>
-            <NavLink to="/projects" className="nl"><span className="ic">▤</span>Projects & clients</NavLink>
-            <NavLink to="/services" className="nl"><span className="ic">◫</span>Services & packages</NavLink>
-          </>}
-          {groups.filter(([, l]) => l.length).map(([h, list]) => (
-            <div key={h}>
-              <div className="navh">{h}</div>
-              {list.map((x) => {
-                const st = ap.data?.modules?.[x.id];
-                return (
-                  <NavLink key={x.id} to={MODULE_INFO[x.id]?.route ?? `/m/${x.id}`} className="nl">
-                    <span className="dot" style={{ background: x.color }} />{x.name}
-                    <span className={`md ${st?.mode}`}>{st?.paused ? "paused" : st?.mode === "autopilot" ? "auto" : st?.mode}</span>
-                  </NavLink>
-                );
-              })}
-            </div>
+        <nav className="side">
+          <div className="brand"><i>A</i><div><b>Adex HQ</b><small>{m.workspace.name} · {m.role}</small></div></div>
+          {TABS.slice(0, 4).map((t) => (
+            <NavLink key={t.to} to={t.to} end={t.end} className="nl"><Icon name={t.icon} />{t.label}
+              {t.to === "/" && needs > 0 && <span className="badge">{needs}</span>}</NavLink>
           ))}
+          <NavLink to="/autopilot" className="nl"><Icon name="gear" />Autopilot</NavLink>
+          <div className="navh">MODULES</div>
+          {m.modules.filter((x) => x.id !== "adex").map((x) => {
+            const st = ap.data?.modules?.[x.id];
+            return (
+              <NavLink key={x.id} to={MODULE_INFO[x.id]?.route ?? `/m/${x.id}`} className="nl">
+                <span className="dot" style={{ background: x.color }} />{x.name}
+                <span className={`md ${st?.mode}`}>{st?.paused ? "paused" : st?.mode === "autopilot" ? "auto" : st?.mode}</span>
+              </NavLink>
+            );
+          })}
           <div className="ws">
-            <div><b>{m.workspace.name}</b><small>{m.role} · plan {m.workspace.plan}</small></div>
-            {!m.dev && <button className="btn" onClick={() => logout.mutate()}>Sign out</button>}
+            <div className="grow"><b>{m.workspace.name}</b><small>plan {m.workspace.plan} · selling {m.selling ? "on" : "off"}</small></div>
+            <NavLink to="/more" className="btn sm">More</NavLink>
           </div>
-          <div className="foot">Selling: {m.selling ? "on" : "off"}{m.dev ? " · DEV (no login)" : ""}</div>
         </nav>
+
         <div className="main">
-          <header className="topbar">
-            <h1>{TITLES[loc.pathname] ?? mod(loc.pathname.split("/")[2] || "")?.name ?? "Adex HQ"}</h1>
-            <span className={`live ${stopped ? "off" : ""}`}><i />{stopped ? "All autopilot stopped" : `Autopilot on · ${autoCount} module${autoCount === 1 ? "" : "s"}`}</span>
-            <button className={`stopall ${stopped ? "resume" : ""}`} disabled={stopAll.isPending}
-              onClick={() => (stopped || confirm("Stop ALL autopilot? Queued actions wait until you resume.")) && stopAll.mutate(!stopped)}>
-              {stopped ? "▶ Resume" : "■ Stop all"}
-            </button>
+          <header className="top">
+            {isDetail && <button className="back desktop-hide" onClick={goBack} aria-label="Back">‹</button>}
+            <h1>{title(loc.pathname, mod)}</h1>
+            <NavLink to="/autopilot" className={`ap-pill ${stopped ? "off" : ""}`} aria-label="Autopilot status">
+              <i /><span className="ap-txt">{stopped ? "Stopped" : `${autoCount} on auto`}</span>
+            </NavLink>
+            <button className={`stop ${stopped ? "resume" : ""}`} disabled={stopAll.isPending} onClick={toggleStop}>{stopped ? "▶ Resume" : "■ Stop"}</button>
           </header>
           <div className="page">
+            {stopped && (
+              <div className="banner"><span className="grow"><b>All autopilot is stopped.</b> Nothing runs until you resume.</span>
+                <button className="btn sm" onClick={toggleStop}>Resume</button></div>
+            )}
             <Routes>
               <Route path="/" element={<Tower />} />
               <Route path="/autopilot" element={<Autopilot />} />
               <Route path="/ge" element={<GrowthEngine />} />
+              <Route path="/ge/:slug" element={<GrowthEngine />} />
               <Route path="/projects" element={<Projects />} />
-              <Route path="/services" element={<Services />} />
+              <Route path="/projects/:id" element={<Projects />} />
+              <Route path="/sell" element={<Services />} />
+              <Route path="/services" element={<Navigate to="/sell" replace />} />
+              <Route path="/more" element={<More />} />
               <Route path="/m/:id" element={<Soon />} />
               <Route path="*" element={<div className="card muted">Not found.</div>} />
             </Routes>
           </div>
         </div>
       </div>
-      <nav className="tabbar">
-        <NavLink to="/" end><span>◉</span>Tower</NavLink>
-        <NavLink to="/autopilot"><span>⚙</span>Autopilot</NavLink>
-        <NavLink to="/projects"><span>▤</span>Projects</NavLink>
-        <NavLink to="/ge"><span>↗</span>Growth</NavLink>
+      <nav className="tabs" aria-label="Main">
+        {TABS.map((t) => (
+          <NavLink key={t.to} to={t.to} end={t.end}><Icon name={t.icon} />{t.label}
+            {t.to === "/" && needs > 0 && <span className="badge">{needs}</span>}</NavLink>
+        ))}
       </nav>
-      {msg && <div className="toast">{msg}</div>}
+      {msg && <div className="toast" role="status">{msg}</div>}
+      {confirmEl}
     </Ctx.Provider>
   );
 }

@@ -127,6 +127,7 @@ def migrate():
     cols = [r["name"] for r in q("PRAGMA table_info(projects)")]
     if "rs_path" not in cols:
         ex("ALTER TABLE projects ADD COLUMN rs_path TEXT DEFAULT ''")
+    ex("UPDATE modules SET loc='VPS' WHERE id IN ('ge','adex') AND loc!='VPS'")  # both run on the VPS since 3 Dec
 
 
 def init_db(ws=OWNER_WS, name="Adex"):
@@ -223,13 +224,24 @@ def create_action(ws, module, title, detail="", money=False, payload=None, needs
     return aid
 
 
+def rewindow(ws, ap, module=None):
+    """After Stop all / pause ends, queued actions must not fire at once: give them a fresh cancel window."""
+    win = int(ap.get("cancel_window_min", 15)) * 60
+    sql = "UPDATE actions SET run_at=? WHERE workspace_id=? AND status='pending' AND run_at<?"
+    args = [time.time() + win, ws, time.time() + win]
+    if module:
+        sql += " AND module=?"
+        args.append(module)
+    db().execute(sql, args)
+
+
 def decide_action(ws, aid, decision, note=""):
     a = q1("SELECT * FROM actions WHERE id=? AND workspace_id=?", aid, ws)
     if not a or a["status"] not in ("pending", "needs_you"):
         return False
     if decision == "cancel":
         ex("UPDATE actions SET status='cancelled', decided=?, note=? WHERE id=?", now(), note, aid)
-        event(ws, a["module"], "blocked", f"You cancelled: {a['title']}", note)
+        event(ws, a["module"], "blocked", f"You {'rejected' if a['status'] == 'needs_you' else 'cancelled'}: {a['title']}", note)
     elif decision == "approve":
         if a["money"] and len(note.split()) < 2:
             raise ValueError("money actions need your own words in the note")
@@ -360,6 +372,8 @@ def update_step(ws, step_id, state, note=""):
         raise LookupError("no such step")
     if state not in ("done", "now", "todo", "wait"):
         raise ValueError("bad state")
+    if state == "done" and s["state"] != "now":
+        raise ValueError("this step is not the current one any more — refresh")
     ex("UPDATE steps SET state=?, note=COALESCE(NULLIF(?, ''), note), updated=? WHERE id=?", state, note, now(), step_id)
     if state == "done":
         nxt = q1("SELECT id FROM steps WHERE project_id=? AND idx>? AND state='todo' ORDER BY idx LIMIT 1",
@@ -590,6 +604,8 @@ class H(BaseHTTPRequestHandler):
             ap = get_setting(ws, "autopilot", {})
             if method == "POST":
                 if "stopped" in b:
+                    if ap.get("stopped") and not b["stopped"]:  # resume: held actions get a fresh cancel window
+                        rewindow(ws, ap)
                     ap["stopped"] = bool(b["stopped"])
                     event(ws, "adex", "alert", "Stop all" if ap["stopped"] else "Autopilot resumed")
                     notify(ws, "Adex HQ · STOP ALL pressed" if ap["stopped"] else "Adex HQ · autopilot resumed")
@@ -603,6 +619,8 @@ class H(BaseHTTPRequestHandler):
                         m["mode"] = b["mode"]
                         event(ws, b["module"], "auto", f"Mode → {b['mode']}")
                     if "paused" in b:
+                        if m.get("paused") and not b["paused"]:
+                            rewindow(ws, ap, b["module"])
                         m["paused"] = bool(b["paused"])
                         event(ws, b["module"], "alert", "Paused" if m["paused"] else "Resumed")
                 set_setting(ws, "autopilot", ap)
