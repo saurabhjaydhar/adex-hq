@@ -6,7 +6,11 @@ export interface Service { id: string; name: string; group: "Strategy" | "Ads & 
 export const SERVICES: Service[] = [
   { id: "audit", name: "Website audit", group: "Strategy", unit: "one-time", price: 4999, engine: "Growth Engine", steps: ["Fetch site", "Speed / mobile / CTA / tracking / SEO", "Fix list + report"] },
   { id: "strategy", name: "Ad strategy + funnel", group: "Strategy", unit: "one-time", price: 9999, engine: "Growth Engine", steps: ["Brief", "Market + local competitors", "Funnel + media plan"] },
-  { id: "campaign", name: "Campaign management", group: "Ads & leads", unit: "per month", price: 14999, engine: "Growth Engine", steps: ["Launch (approval)", "Daily optimiser", "Weekly learnings", "Monthly report"] },
+  { id: "campaign", name: "Meta ads (Facebook + Instagram)", group: "Ads & leads", unit: "per month", price: 14999, engine: "Growth Engine · Meta Ads MCP", steps: ["Launch (approval)", "Daily optimiser", "Weekly learnings", "Monthly report"] },
+  { id: "gads", name: "Google Ads (Search / PMax / Shopping)", group: "Ads & leads", unit: "per month", price: 14999, engine: "Growth Engine · Google Ads API", steps: ["Keywords + structure", "Launch (approval)", "Search terms + negatives weekly", "Monthly report"] },
+  { id: "wa_ads", name: "WhatsApp marketing (click-to-WhatsApp + broadcasts)", group: "Ads & leads", unit: "per month", price: 9999, engine: "Meta + WhatsApp API", steps: ["CTWA ads", "Bot first reply", "Templates (approval)", "Opt-in broadcasts", "Report"] },
+  { id: "yt", name: "YouTube ads", group: "Ads & leads", unit: "per month", price: 9999, engine: "Google Ads", steps: ["Video (Reel Studio)", "Audiences", "Launch (approval)", "Report"] },
+  { id: "li", name: "LinkedIn ads (B2B)", group: "Ads & leads", unit: "per month", price: 14999, engine: "LinkedIn Campaign Manager", steps: ["Audiences by title", "Lead gen form", "Launch (approval)", "Report"] },
   { id: "leads", name: "Lead engine setup", group: "Ads & leads", unit: "one-time", price: 7999, engine: "Growth Engine", steps: ["Form / click-to-WhatsApp", "Scoring", "WhatsApp auto-reply", "CRM + booking"] },
   { id: "landing", name: "Landing page", group: "Ads & leads", unit: "one-time", price: 6999, engine: "Growth Engine", steps: ["Copy", "Page", "Tracking", "Publish"] },
   { id: "reel", name: "Reel", group: "Video", unit: "per reel", price: 2499, engine: "Reel Studio (PC)", steps: ["Script (approval)", "Shot modes", "Generate / shoot", "Edit on PC", "Review", "Client OK"] },
