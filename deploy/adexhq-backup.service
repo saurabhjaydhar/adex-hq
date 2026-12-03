@@ -1,0 +1,10 @@
+[Unit]
+Description=Adex HQ daily database backup (14 kept in /opt/adex-hq/backups)
+
+[Service]
+Type=oneshot
+User=adexhq
+Group=adexhq
+WorkingDirectory=/opt/adex-hq/app
+EnvironmentFile=/etc/adex-hq.env
+ExecStart=/usr/bin/python3 server/backup.py --keep 14

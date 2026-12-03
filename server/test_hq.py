@@ -123,6 +123,14 @@ class HQTest(unittest.TestCase):
 
     def test_ge_down_is_503(self):
         self.assertEqual(self.c.call("/api/ge/products")[0], 503)
+        self.assertEqual(self.c.call("/api/gefile/report/../../etc")[0], 404)
+
+    def test_zz_login_rate_limit(self):  # runs last: locks 127.0.0.1 for 10 min
+        x = Client(self.base)
+        codes = [x.call("/api/login", {"email": "owner@test.local", "password": "wrong"})[0] for _ in range(6)]
+        self.assertEqual(codes[:5], [401] * 5)
+        self.assertEqual(codes[5], 429)
+        self.assertEqual(x.call("/api/login", {"email": "owner@test.local", "password": TEST_PW})[0], 429)
 
 
 if __name__ == "__main__":

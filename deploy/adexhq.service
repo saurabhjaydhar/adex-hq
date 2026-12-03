@@ -1,0 +1,21 @@
+[Unit]
+Description=Adex HQ core (login, workspaces, feed, autopilot, agency) on 10.0.1.1:18797 behind Coolify Traefik
+After=network-online.target docker.service adexhq-ge.service
+Wants=network-online.target
+
+[Service]
+User=adexhq
+Group=adexhq
+WorkingDirectory=/opt/adex-hq/app
+EnvironmentFile=/etc/adex-hq.env
+ExecStart=/usr/bin/python3 -u server/hq.py serve --port 18797
+StandardOutput=append:/opt/adex-hq/data/hq.log
+StandardError=append:/opt/adex-hq/data/hq.log
+Restart=always
+RestartSec=5
+MemoryMax=600M
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

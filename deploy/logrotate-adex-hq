@@ -1,0 +1,11 @@
+# Adex HQ logs: weekly, 8 kept, compressed. Installed by setup_vps.sh to /etc/logrotate.d/adex-hq.
+/opt/adex-hq/data/*.log {
+    weekly
+    rotate 8
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    su adexhq adexhq
+}

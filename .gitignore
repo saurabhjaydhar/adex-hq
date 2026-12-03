@@ -6,3 +6,4 @@ dist/
 data/
 __pycache__/
 *.tsbuildinfo
+vps-pull/

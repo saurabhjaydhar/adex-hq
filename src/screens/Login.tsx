@@ -22,7 +22,7 @@ export default function Login({ onDone }: { onDone: () => void }) {
         <input className="inp" type="password" autoComplete="current-password" value={pw} onChange={(e) => setPw(e.target.value)} required />
         {err && <p style={{ color: "var(--red)", fontSize: 13 }}>{err}</p>}
         <button className="btn pri" style={{ width: "100%", marginTop: 14, padding: 11 }} disabled={busy}>{busy ? "…" : "Sign in"}</button>
-        <p className="muted sm" style={{ marginBottom: 0 }}>First time? On the PC run: <code>python server/hq.py set-password --email you@…</code></p>
+        <p className="muted sm" style={{ marginBottom: 0 }}>First time? On the PC run: <code>python adex-hq/deploy/deploy.py set-password --email you@…</code> and follow it.</p>
       </form>
     </div>
   );

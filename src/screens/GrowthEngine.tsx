@@ -4,7 +4,8 @@ import { api } from "../api";
 import { useHq } from "../App";
 
 const STAGES: [string, string][] = [["classify", "Category"], ["brief", "Brief"], ["market", "Market"], ["funnel", "Funnel"], ["ads", "Ads"], ["landing", "Landing"], ["leads", "Leads"]];
-const GE_DASH = "http://127.0.0.1:8787";
+const LOCAL = ["localhost", "127.0.0.1"].includes(window.location.hostname);
+const GE_DASH = "http://127.0.0.1:8787"; // full GE dashboard has no login → only linked when HQ runs on the PC
 
 interface Prod { slug: string; name: string; oneliner: string; stages: Record<string, string>; ads: number; job: { running: boolean; cmd: string } | null }
 
@@ -72,8 +73,9 @@ export default function GrowthEngine() {
             <span style={{ flex: 1 }} />
             {busy ? (p.job?.running ? <button className="btn dan" onClick={() => stop.mutate()}>■ Stop</button> : <span className="pill">running from CLI</span>)
               : next && <button className="btn pri" onClick={() => run.mutate({ stage: "all" })}>▶ Run remaining</button>}
-            <a className="btn" href={`${GE_DASH}/report/${p.slug}`} target="_blank" rel="noopener">Report ↗</a>
-            <a className="btn" href={GE_DASH} target="_blank" rel="noopener">Full GE dashboard ↗</a>
+            <a className="btn" href={`/api/gefile/report/${p.slug}`} target="_blank" rel="noopener">Report ↗</a>
+            {p.files?.includes("out/05_landing/index.html") && <a className="btn" href={`/api/gefile/p/${p.slug}/out/05_landing/index.html`} target="_blank" rel="noopener">Landing ↗</a>}
+            {LOCAL && <a className="btn" href={GE_DASH} target="_blank" rel="noopener">Full GE dashboard ↗</a>}
           </div>
           <p className="muted" style={{ margin: "0 0 12px" }}>{p.oneliner || "Brief not written yet"} · {p.usage.calls} runs · {Math.round(p.usage.secs / 60)} min</p>
 

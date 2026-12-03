@@ -35,6 +35,11 @@ APP = Path(__file__).resolve().parent.parent
 DB_PATH = Path(os.environ.get("HQ_DB", APP / "data" / "hq.sqlite"))
 GE_URL = os.environ.get("GE_URL", "http://127.0.0.1:8787")
 SELLING = os.environ.get("HQ_SELLING", "0") == "1"
+BIND = os.environ.get("HQ_BIND", "127.0.0.1")
+PUBLIC_URL = os.environ.get("HQ_PUBLIC_URL", "")
+TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+TG_CHAT = os.environ.get("TG_CHAT", "")
+LOGIN_FAILS = {}  # ip -> [timestamps]; 5 failures in 10 min = locked for 10 min
 DIST = APP / "dist"
 CATALOG = Path(__file__).resolve().parent / "catalog.json"
 OWNER_WS = "adex"
@@ -157,6 +162,23 @@ def event(ws, module, kind, text, sub=""):
     ex("INSERT INTO events(workspace_id,t,module,kind,text,sub) VALUES(?,?,?,?,?,?)", ws, now(), module, kind, text, sub)
 
 
+def notify(ws, text):
+    """Phone alert for things that need Saurabh (owner workspace only). Silent if no bot is configured."""
+    if not (TG_TOKEN and TG_CHAT) or ws != OWNER_WS:
+        return
+
+    def _send():
+        try:
+            body = json.dumps({"chat_id": TG_CHAT, "text": text + (f"\n{PUBLIC_URL}" if PUBLIC_URL else ""),
+                               "disable_web_page_preview": True}).encode()
+            req = urllib.request.Request(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage", data=body,
+                                         headers={"Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=10).read()
+        except Exception as e:  # never break the caller
+            print("telegram:", e, file=sys.stderr)
+    threading.Thread(target=_send, daemon=True).start()
+
+
 def entitled(ws, module):
     r = q1("SELECT status FROM entitlements WHERE workspace_id=? AND module_id=?", ws, module)
     return bool(r and r["status"] in ("active", "trial"))
@@ -173,6 +195,9 @@ def create_action(ws, module, title, detail="", money=False, payload=None, needs
              time.time() + win if status == "pending" else None, json.dumps(payload or {}))
     event(ws, module, "auto" if status == "pending" else "blocked",
           f"{'Queued' if status == 'pending' else 'Needs you'}: {title}", detail)
+    if status == "needs_you" or money:
+        notify(ws, f"Adex HQ · {'Needs you' if status == 'needs_you' else f'Runs in {win // 60} min unless you cancel'}: "
+                   f"{title}" + (f"\n{detail}" if detail else ""))
     return aid
 
 
@@ -237,6 +262,8 @@ def ge_sync(stop_evt):
                     old = last.get(p["slug"], {}).get(st)
                     if old and old != val and val in ("done", "failed"):
                         event(ws, "ge", "done" if val == "done" else "alert", f"{p['name']}: {st} {val}")
+                        if val == "failed" or (st == "leads" and val == "done"):
+                            notify(ws, f"Adex HQ · Growth Engine: {p['name']} {st} {val}")
                 last[p["slug"]] = p["stages"]
             set_setting(ws, "ge_last", last)
 
@@ -349,7 +376,8 @@ def tower(ws):
 # ---------------------------------------------------------------- HTTP
 class H(BaseHTTPRequestHandler):
     dev = False
-    server_version = "AdexHQ/0.1"
+    server_version = "AdexHQ"
+    sys_version = ""
 
     def log_message(self, *a):
         pass
@@ -421,16 +449,28 @@ class H(BaseHTTPRequestHandler):
             print("ERR", path, repr(e), file=sys.stderr)
             return self.send(500, {"error": "server error"})
 
+    def client_ip(self):
+        xf = self.headers.get("X-Forwarded-For", "")
+        return xf.split(",")[0].strip() if xf and BIND != "127.0.0.1" else self.client_address[0]
+
     def login(self):
         b = self.body()
+        ip = self.client_ip()
+        recent = [t for t in LOGIN_FAILS.get(ip, []) if t > time.time() - 600]
+        if len(recent) >= 5:
+            return self.send(429, {"error": "too many attempts, try again in 10 minutes"})
         u = q1("SELECT * FROM users WHERE email=?", (b.get("email") or "").strip().lower())
         time.sleep(0.3)
         if not u or not check_pw(b.get("password") or "", u["pw"]):
+            LOGIN_FAILS[ip] = recent + [time.time()]
+            if len(LOGIN_FAILS[ip]) == 5:
+                notify(OWNER_WS, f"Adex HQ · 5 failed logins from {ip} (locked 10 min)")
             return self.send(401, {"error": "wrong email or password"})
+        LOGIN_FAILS.pop(ip, None)
         m = q1("SELECT workspace_id FROM memberships WHERE user_id=? ORDER BY rowid LIMIT 1", u["id"])
         tok = secrets.token_urlsafe(32)
         ex("INSERT INTO sessions VALUES(?,?,?,?)", tok, u["id"], m["workspace_id"], time.time() + SESSION_DAYS * 86400)
-        secure = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
+        secure = "; Secure" if (self.headers.get("X-Forwarded-Proto") == "https" or PUBLIC_URL.startswith("https")) else ""
         return self.send(200, {"ok": True}, extra={
             "Set-Cookie": f"hq={tok}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_DAYS * 86400}{secure}"})
 
@@ -456,6 +496,7 @@ class H(BaseHTTPRequestHandler):
                 if "stopped" in b:
                     ap["stopped"] = bool(b["stopped"])
                     event(ws, "adex", "alert", "Stop all" if ap["stopped"] else "Autopilot resumed")
+                    notify(ws, "Adex HQ · STOP ALL pressed" if ap["stopped"] else "Adex HQ · autopilot resumed")
                 if "cancel_window_min" in b:
                     ap["cancel_window_min"] = max(1, min(240, int(b["cancel_window_min"])))
                 if b.get("module"):
@@ -483,9 +524,11 @@ class H(BaseHTTPRequestHandler):
             if not entitled(ws, "adex"):
                 return self.send(403, {"error": "module not in your plan"})
             return self.agency(method, p[1:], b, ws)
-        if p and p[0] == "ge":
+        if p and p[0] in ("ge", "gefile"):
             if not entitled(ws, "ge"):
                 return self.send(403, {"error": "module not in your plan"})
+            if p[0] == "gefile":  # /api/gefile/report/<slug> or /api/gefile/p/<slug>/out/...
+                return self.ge_raw("/" + "/".join(p[1:]))
             return self.ge_proxy(method, p[1:], b)
         return self.send(404, {"error": "not found"})
 
@@ -531,13 +574,29 @@ class H(BaseHTTPRequestHandler):
         except (urllib.error.URLError, OSError):
             return self.send(503, {"error": "Growth Engine is not running (python growth-engine/ge.py serve)"})
 
+    def ge_raw(self, path):
+        if not re.fullmatch(r"/(report/[a-z0-9-]+|p/[a-z0-9-]+/out/[\w./-]+)", path) or ".." in path:
+            return self.send(404, {"error": "not found"})
+        try:
+            with urllib.request.urlopen(GE_URL + path, timeout=15) as r:
+                ctype = r.headers.get("Content-Type", "text/plain")
+                extra = {"Content-Security-Policy": "sandbox allow-scripts"} if "html" in ctype else None
+                return self.send(r.status, r.read(), ctype, extra)
+        except urllib.error.HTTPError as e:
+            return self.send(e.code, e.read())
+        except (urllib.error.URLError, OSError):
+            return self.send(503, {"error": "Growth Engine is not running"})
+
     def static(self, path):
         if not DIST.exists():
             return self.send(404, b"build the UI first: npm run build (or use npm run dev)", "text/plain")
         f = (DIST / path.lstrip("/")).resolve()
         if not (DIST.resolve() in f.parents and f.is_file()):
             f = DIST / "index.html"
-        return self.send(200, f.read_bytes(), mimetypes.guess_type(f.name)[0] or "application/octet-stream")
+        ctype = "application/manifest+json" if f.suffix == ".webmanifest" else (mimetypes.guess_type(f.name)[0] or "application/octet-stream")
+        if f.suffix in (".js", ".css", ".html") and "charset" not in ctype:
+            ctype += "; charset=utf-8"
+        return self.send(200, f.read_bytes(), ctype)
 
 
 def serve(port, dev):
@@ -546,8 +605,10 @@ def serve(port, dev):
     stop = threading.Event()
     threading.Thread(target=scheduler, args=(stop,), daemon=True).start()
     threading.Thread(target=ge_sync, args=(stop,), daemon=True).start()
-    srv = ThreadingHTTPServer(("127.0.0.1", port), H)
-    print(f"Adex HQ core → http://127.0.0.1:{port}{'  (DEV: no login, local only)' if dev else ''}", flush=True)
+    if dev and BIND != "127.0.0.1":
+        raise SystemExit("--dev (no login) is only allowed on 127.0.0.1")
+    srv = ThreadingHTTPServer((BIND, port), H)
+    print(f"Adex HQ core → http://{BIND}:{port}{'  (DEV: no login, local only)' if dev else ''}", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

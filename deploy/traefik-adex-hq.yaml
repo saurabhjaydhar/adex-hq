@@ -1,0 +1,34 @@
+# Adex HQ route for Coolify's Traefik (file provider). setup_vps.sh copies it to
+# /data/coolify/proxy/dynamic/adex-hq.yaml (Traefik reloads by itself). Undo = delete that file.
+http:
+  routers:
+    adexhq-http:
+      rule: Host(`hq.189-72-147-188.sslip.io`)
+      entryPoints: [http]
+      middlewares: [adexhq-to-https]
+      service: adexhq
+    adexhq:
+      rule: Host(`hq.189-72-147-188.sslip.io`)
+      entryPoints: [https]
+      middlewares: [adexhq-headers]
+      service: adexhq
+      tls:
+        certResolver: letsencrypt
+  middlewares:
+    adexhq-to-https:
+      redirectScheme:
+        scheme: https
+        permanent: true
+    adexhq-headers:
+      headers:
+        stsSeconds: 31536000
+        contentTypeNosniff: true
+        frameDeny: true
+        referrerPolicy: no-referrer
+        customResponseHeaders:
+          X-Robots-Tag: "noindex, nofollow"
+  services:
+    adexhq:
+      loadBalancer:
+        servers:
+          - url: "http://10.0.1.1:18797"

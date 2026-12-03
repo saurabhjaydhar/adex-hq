@@ -1,0 +1,25 @@
+[Unit]
+Description=Adex HQ · Growth Engine API (127.0.0.1:18798, reached only through HQ core) + headless claude -p stages
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=adexhq
+Group=adexhq
+WorkingDirectory=/opt/adex-hq/ge
+EnvironmentFile=/etc/adex-hq.env
+Environment=HOME=/opt/adex-hq/home
+Environment=PATH=/opt/adex-hq/home/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 -u ge.py serve --port 18798
+StandardOutput=append:/opt/adex-hq/data/ge.log
+StandardError=append:/opt/adex-hq/data/ge.log
+Restart=always
+RestartSec=10
+Nice=10
+CPUWeight=50
+MemoryMax=2G
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
