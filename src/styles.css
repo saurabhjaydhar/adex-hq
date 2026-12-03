@@ -119,3 +119,5 @@ table.t td{padding:9px 8px;border-bottom:1px solid var(--line);vertical-align:to
 .sd{width:24px;height:24px;flex:none;border-radius:50%;border:2px solid;display:grid;place-items:center;font:800 11px system-ui;color:#111}
 .stp.now .sd{color:var(--txt);box-shadow:0 0 0 4px rgba(245,185,66,.15)} .stp.todo{opacity:.55}
 .stp b{display:block;font-size:13.5px} .stp small{display:block;color:var(--mut);font-size:12px} .stp .who{font:700 11px system-ui;white-space:nowrap}
+
+.pks{grid-template-columns:repeat(5,minmax(0,1fr))} @media (max-width:1300px){.pks{grid-template-columns:repeat(3,minmax(0,1fr))}} @media (max-width:860px){.pks{grid-template-columns:minmax(0,1fr)}}

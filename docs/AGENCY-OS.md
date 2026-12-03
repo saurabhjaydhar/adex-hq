@@ -81,6 +81,39 @@ Reel Studio stays offline on the PC (GPU, models, footage). A small **Studio Wor
 | **Build** | Website or app per quote; maintenance add-on | Quote + monthly |
 | Custom | Any mix; quote generated from the catalog | Quote |
 
+## 5b. Automation & AI (any custom requirement)
+
+Clients will ask for anything: "reply to every call", "remind patients", "connect my form to my CRM", "build us a
+tool". Two kinds of offer:
+
+| Offer | Examples | Billing |
+|---|---|---|
+| **Ready recipes** (built once, set up per client in hours) | WhatsApp auto-reply / chatbot · Missed call → WhatsApp · AI voice agent / IVR (answer calls, qualify, book) · Appointment booking + reminder calls/WhatsApp · Lead follow-up calls · Website AI chat · Form → CRM → Sheet → alert · Weekly report to owner | Setup fee + monthly; usage (call minutes, WhatsApp messages, AI tokens) billed at cost + margin |
+| **Custom automation / tool** | Anything else: internal tool, integration, dashboard, data pipeline | Discovery → quote → build → monthly maintenance |
+
+**Custom workflow:** discovery call → requirements → solution design (tools + monthly running cost for the client) →
+quote (**your approval**) → client OK + advance → build (n8n flow or code in its own repo) → test with the client's
+sample data → go live → monitoring + maintenance retainer.
+
+**Building blocks (to evaluate and approve before use; nothing installed yet):**
+
+| Need | Options |
+|---|---|
+| Phone numbers / IVR (India) | Exotel, Ozonetel, Knowlarity, Plivo, Twilio |
+| AI voice agent (talks, understands Hindi/Hinglish) | ElevenLabs Conversational AI (key already in use), Vapi, Retell, Bolna (open source, India-focused) |
+| WhatsApp | WhatsApp Cloud API (Meta) or a BSP like Interakt / AiSensy / Gupshup |
+| Workflows / glue | n8n (self-hosted on the VPS) |
+| CRM | Twenty (self-hosted) or the client's own CRM |
+
+**Rules for automations:**
+* Promotional calls / SMS in India need the right number type and DLT / TRAI registration and opt-in consent; the
+  voice agent says it is an AI assistant and that the call may be recorded; easy "talk to a human" path.
+* Health, finance and similar clients: no advice from the bot; hand over to a human.
+* Each client automation runs in its own workspace with its own keys; usage is metered per client.
+* HQ shows every live client automation: runs today, failures, minutes / messages used, cost vs plan — failures
+  alert you and can auto-pause that automation only.
+* Good recipes become sellable SaaS modules later (self-serve setup for small businesses).
+
 ## 6. Place in HQ and SaaS
 
 * New HQ sections: **Clients · Projects (board) · Services & packages · Production (video queue incl. PC worker) · Invoices**.

@@ -1,7 +1,7 @@
 // SAMPLE DATA — agency side (services, packages, clients, projects). Prices are placeholders to show the layout.
 
 export type Who = "engine" | "you" | "client" | "pc";
-export interface Service { id: string; name: string; group: "Strategy" | "Ads & leads" | "Video" | "Build" | "Social"; unit: string; price: number; steps: string[]; engine: string }
+export interface Service { id: string; name: string; group: "Strategy" | "Ads & leads" | "Video" | "Build" | "Social" | "Automation & AI"; unit: string; price: number; steps: string[]; engine: string }
 
 export const SERVICES: Service[] = [
   { id: "audit", name: "Website audit", group: "Strategy", unit: "one-time", price: 4999, engine: "Growth Engine", steps: ["Fetch site", "Speed / mobile / CTA / tracking / SEO", "Fix list + report"] },
@@ -13,6 +13,12 @@ export const SERVICES: Service[] = [
   { id: "videoad", name: "Video ad", group: "Video", unit: "per ad", price: 7999, engine: "adex.py + Reel Studio", steps: ["Script (approval)", "Storyboard (approval)", "Flow shots", "Edit on PC", "Review", "Client OK"] },
   { id: "static", name: "Static creative", group: "Video", unit: "per design", price: 799, engine: "design-asset", steps: ["Concept", "Design", "Client OK"] },
   { id: "smm", name: "Social media management", group: "Social", unit: "per month", price: 19999, engine: "Agency OS", steps: ["Monthly plan", "Production", "Schedule", "Report"] },
+  { id: "wa_bot", name: "WhatsApp auto-reply / chatbot", group: "Automation & AI", unit: "setup + per month", price: 9999, engine: "Automation recipe", steps: ["Questions + answers", "Bot flow", "Test", "Go live", "Monitor"] },
+  { id: "voice", name: "AI voice agent / IVR", group: "Automation & AI", unit: "setup + per month", price: 24999, engine: "Automation recipe", steps: ["Call script (approval)", "Number + IVR", "AI voice (Hindi/Hinglish)", "Test calls", "Go live", "Monitor minutes"] },
+  { id: "missed", name: "Missed call → WhatsApp", group: "Automation & AI", unit: "setup + per month", price: 4999, engine: "Automation recipe", steps: ["Number", "WhatsApp template", "Go live"] },
+  { id: "booking", name: "Booking + reminders", group: "Automation & AI", unit: "setup + per month", price: 12999, engine: "Automation recipe", steps: ["Calendar", "Booking link", "Reminder WhatsApp / call", "No-show follow-up"] },
+  { id: "flow", name: "Workflow automation (n8n)", group: "Automation & AI", unit: "per flow", price: 7999, engine: "n8n", steps: ["Map steps", "Build flow", "Test with client data", "Go live"] },
+  { id: "custom", name: "Custom automation / tool", group: "Automation & AI", unit: "quote", price: 0, engine: "Claude Code session / n8n", steps: ["Discovery call", "Requirements", "Solution + running cost", "Quote (approval)", "Build", "Test", "Go live", "Maintenance"] },
   { id: "web", name: "Website build", group: "Build", unit: "quote", price: 0, engine: "Claude Code session", steps: ["Requirements", "PRD", "Design samples (approval)", "Build", "Staging", "Launch"] },
   { id: "app", name: "App build", group: "Build", unit: "quote", price: 0, engine: "Claude Code session", steps: ["Requirements", "PRD", "Design samples (approval)", "Build", "Beta", "Store launch"] },
 ];
@@ -22,6 +28,7 @@ export const PACKAGES: Pack[] = [
   { id: "launch", name: "Launch", tag: "Test ads in 14 days", billing: "one-time", price: 24999, items: [["audit", "1"], ["landing", "1"], ["static", "4"], ["campaign", "14 days"]] },
   { id: "reels", name: "Reels", tag: "Show up every week", billing: "per month", price: 17999, items: [["reel", "8"], ["static", "4"]] },
   { id: "adsleads", name: "Ads + Leads", tag: "Ads that bring calls", billing: "per month · 3-month min", price: 34999, popular: true, items: [["strategy", "1"], ["campaign", "2 campaigns"], ["videoad", "2"], ["static", "6"], ["landing", "1"], ["leads", "1"]] },
+  { id: "automate", name: "Automate", tag: "Never miss a customer", billing: "setup ₹14,999 + per month", price: 9999, items: [["wa_bot", "1"], ["missed", "1"], ["booking", "1"], ["voice", "add-on"]] },
   { id: "growth", name: "Growth", tag: "Ads + content + leads", billing: "per month / yearly −2 months", price: 59999, items: [["strategy", "1"], ["campaign", "2 campaigns"], ["reel", "8"], ["videoad", "2"], ["smm", "1"], ["leads", "1"]] },
 ];
 

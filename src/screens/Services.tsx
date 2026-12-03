@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { PACKAGES, SERVICES, inr } from "../agency";
 import { useHq } from "../App";
 
-const GROUPS = ["Strategy", "Ads & leads", "Video", "Social", "Build"] as const;
+const GROUPS = ["Strategy", "Ads & leads", "Video", "Social", "Automation & AI", "Build"] as const;
 const name = (id: string) => SERVICES.find((s) => s.id === id)?.name ?? id;
 
 export default function Services() {
@@ -16,7 +16,7 @@ export default function Services() {
   return (
     <>
       <div className="ch" style={{ marginBottom: 10 }}>PACKAGES<span className="r muted sm">prices are placeholders · edit in settings</span></div>
-      <div className="grid g4">
+      <div className="grid pks">
         {PACKAGES.map((p) => (
           <div key={p.id} className="card pk" style={p.popular ? { borderColor: "var(--lime)" } : undefined}>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}><b style={{ fontSize: 16, flex: 1 }}>{p.name}</b>{p.popular && <span className="pill lime">most sold</span>}</div>
