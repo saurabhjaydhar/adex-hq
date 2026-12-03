@@ -4,6 +4,8 @@ import { MODULES, type Mod, type ModuleId, type Mode } from "./mock";
 import Tower from "./screens/Tower";
 import Autopilot from "./screens/Autopilot";
 import GrowthEngine from "./screens/GrowthEngine";
+import Services from "./screens/Services";
+import Projects from "./screens/Projects";
 
 interface Hq {
   mods: Mod[];
@@ -17,7 +19,7 @@ const Ctx = createContext<Hq>(null!);
 export const useHq = () => useContext(Ctx);
 export const modById = (mods: Mod[], id: ModuleId) => mods.find((m) => m.id === id)!;
 
-const TITLES: Record<string, string> = { "/": "Control tower", "/autopilot": "Autopilot", "/ge": "Growth Engine" };
+const TITLES: Record<string, string> = { "/": "Control tower", "/autopilot": "Autopilot", "/ge": "Growth Engine", "/projects": "Projects & clients", "/services": "Services & packages" };
 
 export default function App() {
   const [mods, setMods] = useState(MODULES);
@@ -36,6 +38,9 @@ export default function App() {
           <div className="brand"><i>A</i><div><b>Adex HQ</b><small>one place, everything</small></div></div>
           <NavLink to="/" end className="nl"><span className="ic">◉</span>Control tower</NavLink>
           <NavLink to="/autopilot" className="nl"><span className="ic">⚙</span>Autopilot</NavLink>
+          <div className="navh">AGENCY</div>
+          <NavLink to="/projects" className="nl"><span className="ic">▤</span>Projects & clients</NavLink>
+          <NavLink to="/services" className="nl"><span className="ic">◫</span>Services & packages</NavLink>
           {[["MODULES · SELLABLE LATER", ["ge", "cp", "adex", "rs"]], ["OWNER ONLY", ["tmx"]]].map(([h, ids]) => (
             <div key={h as string}>
               <div className="navh">{h as string}</div>
@@ -66,6 +71,8 @@ export default function App() {
               <Route path="/" element={<Tower />} />
               <Route path="/autopilot" element={<Autopilot />} />
               <Route path="/ge" element={<GrowthEngine />} />
+              <Route path="/projects" element={<Projects />} />
+              <Route path="/services" element={<Services />} />
               <Route path="*" element={<div className="card muted">This module screen comes after the samples are approved.</div>} />
             </Routes>
           </div>
@@ -74,8 +81,8 @@ export default function App() {
       <nav className="tabbar">
         <NavLink to="/" end><span>◉</span>Tower</NavLink>
         <NavLink to="/autopilot"><span>⚙</span>Autopilot</NavLink>
-        <NavLink to="/ge"><span>↗</span>Growth</NavLink>
-        <NavLink to="/m/cp"><span>▦</span>Modules</NavLink>
+        <NavLink to="/projects"><span>▤</span>Projects</NavLink>
+        <NavLink to="/services"><span>◫</span>Services</NavLink>
       </nav>
       {msg && <div className="toast">{msg}</div>}
     </Ctx.Provider>
