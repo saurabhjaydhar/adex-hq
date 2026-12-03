@@ -127,3 +127,7 @@ table.t td{padding:9px 8px;border-bottom:1px solid var(--line);vertical-align:to
 code{background:var(--s2);padding:1px 5px;border-radius:5px;font-size:12px}
 
 .btn:disabled,.stopall:disabled{opacity:.4;cursor:not-allowed}
+
+.job{padding:10px 0;border-top:1px solid var(--line)} .job b{font-size:13px} .job small{display:block;font-size:12px;margin-top:4px;word-break:break-word}
+.job .links{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:6px} .thumb{max-width:220px;border-radius:8px;border:1px solid var(--line);display:block}
+.btn.sm2{padding:4px 9px;font-size:11px;border-radius:8px} .jobbtns{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}

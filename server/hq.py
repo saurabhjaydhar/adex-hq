@@ -39,6 +39,16 @@ BIND = os.environ.get("HQ_BIND", "127.0.0.1")
 PUBLIC_URL = os.environ.get("HQ_PUBLIC_URL", "")
 TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TG_CHAT = os.environ.get("TG_CHAT", "")
+FILES = Path(os.environ.get("HQ_FILES", DB_PATH.parent / "files"))
+JOB_KINDS = {  # the ONLY things a Studio Worker will ever run (fixed commands live in the worker, not here)
+    "precheck": "Precheck (layout / safe zones / sync)",
+    "proofs": "Proof stills (sheet.jpg)",
+    "render_draft": "Draft render",
+    "render_final": "Final render + mix + mux → versions/vN",
+    "review_pack": "Review pack for the reviewer model",
+}
+WORKER_ONLINE_S = 40
+MAX_UPLOAD = 200 * 1024 * 1024
 LOGIN_FAILS = {}  # ip -> [timestamps]; 5 failures in 10 min = locked for 10 min
 DIST = APP / "dist"
 CATALOG = Path(__file__).resolve().parent / "catalog.json"
@@ -70,7 +80,12 @@ CREATE TABLE IF NOT EXISTS projects(id INTEGER PRIMARY KEY, workspace_id TEXT, c
   sid TEXT, title TEXT, qty INTEGER, due TEXT, status TEXT, created TEXT);
 CREATE TABLE IF NOT EXISTS steps(id INTEGER PRIMARY KEY, project_id INTEGER, idx INTEGER, name TEXT, who TEXT,
   state TEXT, note TEXT, updated TEXT);
+CREATE TABLE IF NOT EXISTS workers(id INTEGER PRIMARY KEY, workspace_id TEXT, name TEXT, token_hash TEXT UNIQUE,
+  last_seen REAL, info TEXT, created TEXT);
+CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, workspace_id TEXT, project_id INTEGER, kind TEXT, status TEXT,
+  params TEXT, progress INTEGER, message TEXT, worker TEXT, created TEXT, started TEXT, ended TEXT, result TEXT);
 CREATE INDEX IF NOT EXISTS ev_ws ON events(workspace_id, id);
+CREATE INDEX IF NOT EXISTS job_ws ON jobs(workspace_id, status);
 CREATE INDEX IF NOT EXISTS act_ws ON actions(workspace_id, status);
 CREATE INDEX IF NOT EXISTS prj_ws ON projects(workspace_id);
 """
@@ -108,8 +123,15 @@ def ex(sql, *a):
 
 
 # ---------------------------------------------------------------- setup
+def migrate():
+    cols = [r["name"] for r in q("PRAGMA table_info(projects)")]
+    if "rs_path" not in cols:
+        ex("ALTER TABLE projects ADD COLUMN rs_path TEXT DEFAULT ''")
+
+
 def init_db(ws=OWNER_WS, name="Adex"):
     db().executescript(SCHEMA)
+    migrate()
     cat = json.loads(CATALOG.read_text(encoding="utf-8"))
     for m in cat["modules"]:
         ex("INSERT OR IGNORE INTO modules VALUES(?,?,?,?,?,?)", m["id"], m["name"], m["color"], m["sellable"],
@@ -220,7 +242,11 @@ def decide_action(ws, aid, decision, note=""):
 
 
 def run_handler(ws, a):
-    """Real executors (Meta / Google APIs) plug in here per module in a later milestone. Today: record only."""
+    """Executes an approved / due action. PC jobs are queued here; ad-account executors plug in later (M5)."""
+    payload = json.loads(a.get("payload") or "{}")
+    if payload.get("queue_job"):
+        j = payload["queue_job"]
+        queue_job(ws, int(j["project_id"]), j["kind"], j.get("params"))
     return True
 
 
@@ -343,6 +369,71 @@ def update_step(ws, step_id, state, note=""):
         else:
             ex("UPDATE projects SET status='done' WHERE id=?", s["pid"])
         event(ws, "adex", "done", f"{s['title']}: {s['name']} done", note)
+        prj = q1("SELECT rs_path FROM projects WHERE id=?", s["pid"])
+        if s["who"] == "pc" and s["name"].lower().startswith("edit") and prj and prj["rs_path"]:
+            queue_job(ws, s["pid"], "proofs", note="edit marked done")
+
+
+# ---------------------------------------------------------------- Studio Worker jobs
+def queue_job(ws, project_id, kind, params=None, note=""):
+    if kind not in JOB_KINDS:
+        raise ValueError("unknown job kind")
+    prj = q1("SELECT * FROM projects WHERE id=? AND workspace_id=?", project_id, ws)
+    if not prj:
+        raise LookupError("no such project")
+    if not prj.get("rs_path"):
+        raise ValueError("link a Reel Studio project folder to this project first")
+    dup = q1("SELECT id FROM jobs WHERE workspace_id=? AND project_id=? AND kind=? AND status IN ('queued','running')",
+             ws, project_id, kind)
+    if dup:
+        return dup["id"]
+    jid = ex("INSERT INTO jobs(workspace_id,project_id,kind,status,params,progress,message,created) VALUES(?,?,?,?,?,?,?,?)",
+             ws, project_id, kind, "queued", json.dumps({"rs_path": prj["rs_path"], **(params or {})}), 0, note, now())
+    event(ws, "rs", "auto", f"Queued for PC: {JOB_KINDS[kind]}", prj["title"])
+    return jid
+
+
+def worker_auth(header):
+    tok = (header or "").removeprefix("Bearer ").strip()
+    if len(tok) < 20:
+        return None
+    return q1("SELECT * FROM workers WHERE token_hash=?", hashlib.sha256(tok.encode()).hexdigest())
+
+
+def workers_state(ws):
+    out = q("SELECT id,name,last_seen,info FROM workers WHERE workspace_id=? ORDER BY id", ws)
+    for w in out:
+        w["online"] = bool(w["last_seen"] and time.time() - w["last_seen"] < WORKER_ONLINE_S)
+        w["info"] = json.loads(w["info"] or "{}")
+    return out
+
+
+def jobs_list(ws, limit=40):
+    rows = q("SELECT j.*, p.title FROM jobs j LEFT JOIN projects p ON p.id=j.project_id WHERE j.workspace_id=? "
+             "ORDER BY CASE j.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, j.id DESC LIMIT ?", ws, limit)
+    for r in rows:
+        r["params"] = json.loads(r["params"] or "{}")
+        r["result"] = json.loads(r["result"] or "{}")
+        r["label"] = JOB_KINDS.get(r["kind"], r["kind"])
+    return rows
+
+
+def job_finished(ws, job, ok, result, message):
+    ex("UPDATE jobs SET status=?, progress=?, message=?, ended=?, result=? WHERE id=?",
+       "done" if ok else "failed", 100 if ok else job["progress"], message[:500], now(), json.dumps(result), job["id"])
+    prj = q1("SELECT * FROM projects WHERE id=?", job["project_id"]) or {"title": "?", "id": 0}
+    label = JOB_KINDS.get(job["kind"], job["kind"])
+    event(ws, "rs", "done" if ok else "alert", f"{label} {'done' if ok else 'FAILED'}", f"{prj['title']} · {message[:120]}")
+    if not ok:
+        notify(ws, f"Adex HQ · PC job failed: {label}\n{prj['title']}\n{message[:200]}")
+        return
+    # chain: proofs → you look at the sheet → approve → final render → review pack
+    if job["kind"] == "proofs":
+        create_action(ws, "rs", f"Proofs ready: {prj['title']}", "Look at the sheet; approve = start the final render",
+                      payload={"queue_job": {"project_id": prj["id"], "kind": "render_final"}}, needs_you=True)
+    elif job["kind"] == "render_final":
+        queue_job(ws, prj["id"], "review_pack", {"video": result.get("final")}, "after final render")
+        notify(ws, f"Adex HQ · Final render done: {prj['title']} ({result.get('version', '')})")
 
 
 # ---------------------------------------------------------------- tower
@@ -370,7 +461,7 @@ def tower(ws):
             "kpi": {"clients": clients, "projects": {r["status"]: r["n"] for r in projects},
                     "ge_products": len(ge), "ge_running": sum(1 for p in ge if "running" in p["stages"].values()),
                     "needs": len(needs), "pending": len(pending)},
-            "ge_up": ge_up}
+            "ge_up": ge_up, "workers": workers_state(ws), "jobs": jobs_list(ws, 12)}
 
 
 # ---------------------------------------------------------------- HTTP
@@ -435,6 +526,11 @@ class H(BaseHTTPRequestHandler):
                 return self.login()
             if parts[1:] == ["health"]:
                 return self.send(200, {"ok": True})
+            if parts[1:2] == ["worker"]:
+                w = worker_auth(self.headers.get("Authorization"))
+                if not w:
+                    return self.send(401, {"error": "worker token"})
+                return self.worker_api(method, parts[2:], w)
             if method == "POST" and not self.same_origin():
                 return self.send(403, {"error": "cross-origin"})
             s = self.session()
@@ -520,6 +616,8 @@ class H(BaseHTTPRequestHandler):
         if len(p) == 3 and p[0] == "actions" and method == "POST":
             ok = decide_action(ws, int(p[1]), p[2], (b.get("note") or "").strip())
             return self.send(200 if ok else 409, {"ok": ok})
+        if len(p) == 3 and p[0] == "files":
+            return self.serve_file(ws, int(p[1]), p[2])
         if p and p[0] == "agency":
             if not entitled(ws, "adex"):
                 return self.send(403, {"error": "module not in your plan"})
@@ -556,6 +654,21 @@ class H(BaseHTTPRequestHandler):
         if len(p) == 2 and p[0] == "projects":
             r = project_rows(ws, int(p[1]))
             return self.send(200, r[0]) if r else self.send(404, {"error": "not found"})
+        if p == ["jobs"]:
+            return self.send(200, {"jobs": jobs_list(ws), "workers": workers_state(ws), "kinds": JOB_KINDS})
+        if len(p) == 3 and p[0] == "projects" and p[2] == "jobs" and method == "POST":
+            if not entitled(ws, "rs"):
+                return self.send(403, {"error": "Reel Studio module not in your plan"})
+            return self.send(200, {"id": queue_job(ws, int(p[1]), b.get("kind", ""))})
+        if len(p) == 3 and p[0] == "projects" and p[2] == "link" and method == "POST":
+            path = (b.get("rs_path") or "").strip().replace("\\", "/").strip("/")
+            if path and (".." in path.split("/") or ":" in path or not re.fullmatch(r"[\w ./()-]+", path)):
+                raise ValueError("give the project folder relative to C:\\content-creation, e.g. creator/adex/projects/2026-12-03_name")
+            ex("UPDATE projects SET rs_path=? WHERE id=? AND workspace_id=?", path, int(p[1]), ws)
+            return self.send(200, {"ok": True})
+        if len(p) == 2 and p[0] == "jobs" and method == "POST":  # cancel a queued job
+            ex("UPDATE jobs SET status='cancelled', ended=? WHERE id=? AND workspace_id=? AND status='queued'", now(), int(p[1]), ws)
+            return self.send(200, {"ok": True})
         if len(p) == 2 and p[0] == "steps" and method == "POST":
             update_step(ws, int(p[1]), b.get("state", "done"), (b.get("note") or "").strip())
             return self.send(200, {"ok": True})
@@ -573,6 +686,70 @@ class H(BaseHTTPRequestHandler):
             return self.send(e.code, e.read())
         except (urllib.error.URLError, OSError):
             return self.send(503, {"error": "Growth Engine is not running (python growth-engine/ge.py serve)"})
+
+    def worker_api(self, method, p, w):
+        ws = w["workspace_id"]
+        if p == ["files"] and method == "POST":  # raw upload: X-Job, X-Name headers
+            return self.upload(ws, w)
+        b = self.body() if method == "POST" else {}
+        ex("UPDATE workers SET last_seen=?, info=COALESCE(?, info) WHERE id=?", time.time(),
+           json.dumps(b["info"]) if b.get("info") else None, w["id"])
+        ap = get_setting(ws, "autopilot", {})
+        held = bool(ap.get("stopped") or ap.get("modules", {}).get("rs", {}).get("paused"))
+        if p == ["heartbeat"]:
+            running = [r["id"] for r in q("SELECT id FROM jobs WHERE workspace_id=? AND status='running' AND worker=?", ws, w["name"])]
+            cancelled = [r["id"] for r in q("SELECT id FROM jobs WHERE workspace_id=? AND status='cancelled' AND worker=? "
+                                            "AND ended>?", ws, w["name"], (dt.datetime.now() - dt.timedelta(minutes=10)).isoformat())]
+            return self.send(200, {"stop": held, "cancel": cancelled, "running": running})
+        if p == ["claim"]:
+            if held or not entitled(ws, "rs"):
+                return self.send(200, {"job": None, "held": held})
+            j = q1("SELECT * FROM jobs WHERE workspace_id=? AND status='queued' ORDER BY id LIMIT 1", ws)
+            if not j:
+                return self.send(200, {"job": None})
+            ex("UPDATE jobs SET status='running', worker=?, started=?, message='started' WHERE id=? AND status='queued'",
+               w["name"], now(), j["id"])
+            j["params"] = json.loads(j["params"] or "{}")
+            event(ws, "rs", "auto", f"PC started: {JOB_KINDS.get(j['kind'], j['kind'])}", j["params"].get("rs_path", ""))
+            return self.send(200, {"job": {k: j[k] for k in ("id", "kind", "params")}})
+        if len(p) == 3 and p[0] == "jobs":
+            j = q1("SELECT * FROM jobs WHERE id=? AND workspace_id=? AND worker=?", int(p[1]), ws, w["name"])
+            if not j or j["status"] != "running":
+                return self.send(409, {"error": "job not running"})
+            if p[2] == "progress":
+                ex("UPDATE jobs SET progress=?, message=? WHERE id=?", max(0, min(99, int(b.get("progress", 0)))),
+                   str(b.get("message", ""))[:300], j["id"])
+                return self.send(200, {"ok": True})
+            if p[2] == "done":
+                job_finished(ws, j, bool(b.get("ok")), b.get("result") or {}, str(b.get("message", "")))
+                return self.send(200, {"ok": True})
+        return self.send(404, {"error": "not found"})
+
+    def upload(self, ws, w):
+        jid = int(self.headers.get("X-Job") or 0)
+        name = re.sub(r"[^\w.-]+", "_", Path(self.headers.get("X-Name") or "file").name)[:120]
+        n = int(self.headers.get("Content-Length") or 0)
+        if not q1("SELECT id FROM jobs WHERE id=? AND workspace_id=? AND worker=?", jid, ws, w["name"]):
+            return self.send(404, {"error": "no such job"})
+        if n <= 0 or n > MAX_UPLOAD or name.startswith("."):
+            return self.send(413, {"error": "file too big (max 200 MB) or empty"})
+        d = FILES / ws / str(jid)
+        d.mkdir(parents=True, exist_ok=True)
+        left = n
+        with open(d / name, "wb") as f:
+            while left:
+                chunk = self.rfile.read(min(1 << 20, left))
+                if not chunk:
+                    break
+                f.write(chunk)
+                left -= len(chunk)
+        return self.send(200, {"ok": True, "name": name, "url": f"/api/files/{jid}/{name}"})
+
+    def serve_file(self, ws, jid, name):
+        f = (FILES / ws / str(jid) / Path(name).name)
+        if not q1("SELECT id FROM jobs WHERE id=? AND workspace_id=?", jid, ws) or not f.is_file():
+            return self.send(404, {"error": "not found"})
+        return self.send(200, f.read_bytes(), mimetypes.guess_type(f.name)[0] or "application/octet-stream")
 
     def ge_raw(self, path):
         if not re.fullmatch(r"/(report/[a-z0-9-]+|p/[a-z0-9-]+/out/[\w./-]+)", path) or ".." in path:
@@ -622,6 +799,8 @@ def main():
     p = sp.add_parser("set-password")
     p.add_argument("--email", required=True)
     p.add_argument("--name", default="Saurabh")
+    p = sp.add_parser("worker-token")
+    p.add_argument("--name", default="pc")
     p = sp.add_parser("serve")
     p.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8790)))
     p.add_argument("--dev", action="store_true")
@@ -644,6 +823,13 @@ def main():
         ex("INSERT OR IGNORE INTO memberships VALUES(?,?,?)", uid, OWNER_WS, "owner")
         ex("DELETE FROM sessions WHERE user_id=?", uid)
         print(f"login ready for {email} (workspace {OWNER_WS}, owner)")
+    elif a.cmd == "worker-token":
+        init_db()
+        tok = secrets.token_urlsafe(32)
+        ex("DELETE FROM workers WHERE workspace_id=? AND name=?", OWNER_WS, a.name)
+        ex("INSERT INTO workers(workspace_id,name,token_hash,created) VALUES(?,?,?,?)", OWNER_WS, a.name,
+           hashlib.sha256(tok.encode()).hexdigest(), now())
+        print(tok)  # read by deploy.py worker-setup and written to a local file; never shown
     else:
         serve(a.port, a.dev)
 

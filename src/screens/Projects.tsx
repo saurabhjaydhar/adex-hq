@@ -3,6 +3,7 @@ import { Link, useSearchParams } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, inr, WHO, type Client, type Project, type Who } from "../api";
 import { useHq } from "../App";
+import { StudioPanel, WorkerKpi } from "./Studio";
 
 const STATE_ICON = { done: "✓", now: "●", wait: "…", todo: "" } as const;
 
@@ -43,7 +44,7 @@ export default function Projects() {
         <div className="card kpi"><b>{clients.data?.length ?? 0}</b><small>Clients</small></div>
         <div className="card kpi"><b>{inr(retainers) === "Quote" ? "₹0" : inr(retainers)}</b><small>Active order value</small></div>
         <div className="card kpi"><b>{active.length}</b><small>Active projects · {waitingYou} waiting on you</small></div>
-        <div className="card kpi"><b className="muted">PC worker</b><small>Studio Worker comes in the next milestone</small></div>
+        <WorkerKpi />
       </div>
 
       <div className="split" style={{ marginTop: 16, gridTemplateColumns: "minmax(0,1fr) minmax(0,1.5fr)" }}>
@@ -93,6 +94,7 @@ export default function Projects() {
               <p className="muted sm" style={{ margin: "12px 0 0" }}>Auto steps will run by themselves once each engine is connected (Growth Engine first). For now you mark steps done.</p>
             </div>
           ) : <div className="card muted">Pick a project.</div>}
+          {p && <StudioPanel key={p.id} p={p} />}
         </div>
       </div>
     </>

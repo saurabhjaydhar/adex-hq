@@ -125,6 +125,70 @@ class HQTest(unittest.TestCase):
         self.assertEqual(self.c.call("/api/ge/products")[0], 503)
         self.assertEqual(self.c.call("/api/gefile/report/../../etc")[0], 404)
 
+    def worker_call(self, path, body=None, raw=None, headers=None, token=None):
+        h = {"Authorization": f"Bearer {token or self.wtok}", **(headers or {})}
+        data = raw if raw is not None else json.dumps(body or {}).encode()
+        if raw is None:
+            h["Content-Type"] = "application/json"
+        req = urllib.request.Request(self.base + "/api/worker" + path, data=data, headers=h, method="POST")
+        try:
+            with urllib.request.urlopen(req) as r:
+                return r.status, json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
+
+    def test_studio_worker_chain(self):
+        import hashlib, secrets
+        self.wtok = secrets.token_urlsafe(32)
+        hq.ex("INSERT INTO workers(workspace_id,name,token_hash,created) VALUES(?,?,?,?)", "adex", "pc",
+              hashlib.sha256(self.wtok.encode()).hexdigest(), hq.now())
+        self.assertEqual(self.worker_call("/heartbeat", token="x" * 40)[0], 401)
+        _, cl = self.c.call("/api/agency/clients", {"name": "Reel Client"})
+        _, o = self.c.call("/api/agency/orders", {"client_id": cl["id"], "lines": [{"sid": "reel", "qty": 1}]})
+        pid = o["projects"][0]
+        self.assertEqual(self.c.call(f"/api/agency/projects/{pid}/jobs", {"kind": "proofs"})[0], 400)  # no folder yet
+        self.assertEqual(self.c.call(f"/api/agency/projects/{pid}/link", {"rs_path": "../etc"})[0], 400)
+        self.assertEqual(self.c.call(f"/api/agency/projects/{pid}/link", {"rs_path": "creator/adex/projects/x"})[0], 200)
+        # walk to "Edit on PC" and mark it done → proofs job queued by itself
+        prj = self.c.call(f"/api/agency/projects/{pid}")[1]
+        for s in prj["steps"]:
+            self.c.call(f"/api/agency/steps/{s['id']}", {"state": "done"})
+            if s["name"].startswith("Edit"):
+                break
+        jobs = self.c.call("/api/agency/jobs")[1]["jobs"]
+        proofs = [j for j in jobs if j["project_id"] == pid and j["kind"] == "proofs"]
+        self.assertEqual(len(proofs), 1)
+        # stop all → nothing claimed
+        self.c.call("/api/autopilot", {"stopped": True})
+        self.assertIsNone(self.worker_call("/claim")[1]["job"])
+        self.assertTrue(self.worker_call("/heartbeat")[1]["stop"])
+        self.c.call("/api/autopilot", {"stopped": False})
+        _, r = self.worker_call("/claim")
+        job = r["job"]
+        self.assertEqual(job["kind"], "proofs")
+        self.assertEqual(job["params"]["rs_path"], "creator/adex/projects/x")
+        self.assertEqual(self.worker_call(f"/jobs/{job['id']}/progress", {"progress": 40, "message": "proofs 40%"})[0], 200)
+        code, up = self.worker_call("/files", raw=b"\xff\xd8jpegdata", headers={"X-Job": str(job["id"]), "X-Name": "sheet.jpg"})
+        self.assertEqual(code, 200)
+        req = urllib.request.Request(self.base + up["url"], headers={"Cookie": self.c.cookie})
+        with urllib.request.urlopen(req) as rr:
+            self.assertEqual(rr.read(), b"\xff\xd8jpegdata")
+        self.assertEqual(Client(self.base).call(up["url"])[0], 401)  # needs login
+        self.worker_call(f"/jobs/{job['id']}/done", {"ok": True, "message": "done", "result": {"sheet": up["url"]}})
+        # proofs done → "Needs you" action; approving queues the final render
+        t = self.c.call("/api/tower")[1]
+        act = [n for n in t["needs"] if n["type"] == "action" and n["title"].startswith("Proofs ready")]
+        self.assertEqual(len(act), 1)
+        self.assertEqual(self.c.call(f"/api/actions/{act[0]['id']}/approve", {"note": "proofs clean"})[0], 200)
+        _, r = self.worker_call("/claim")
+        self.assertEqual(r["job"]["kind"], "render_final")
+        self.worker_call(f"/jobs/{r['job']['id']}/done", {"ok": True, "message": "done → v1", "result": {"version": "v1", "final": "versions/v1/final.mp4"}})
+        _, r = self.worker_call("/claim")
+        self.assertEqual(r["job"]["kind"], "review_pack")
+        self.worker_call(f"/jobs/{r['job']['id']}/done", {"ok": False, "message": "review_pack failed"})
+        st = {j["kind"]: j["status"] for j in self.c.call("/api/agency/jobs")[1]["jobs"] if j["project_id"] == pid}
+        self.assertEqual(st, {"proofs": "done", "render_final": "done", "review_pack": "failed"})
+
     def test_zz_login_rate_limit(self):  # runs last: locks 127.0.0.1 for 10 min
         x = Client(self.base)
         codes = [x.call("/api/login", {"email": "owner@test.local", "password": "wrong"})[0] for _ in range(6)]

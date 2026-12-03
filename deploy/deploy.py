@@ -8,6 +8,8 @@
   python deploy/deploy.py pull           VPS products + playbook drafts + latest DB backup → adex-hq/vps-pull/
   python deploy/deploy.py set-password --email you@x   prints the ONE command you run yourself to create your login
   python deploy/deploy.py claude-login   prints the command to sign Claude in for the Growth Engine (you do /login)
+  python deploy/deploy.py worker-setup   creates the PC Studio Worker token on the VPS and saves it to worker/.token
+                                         (never printed); re-running replaces the old token
 """
 import argparse
 import io
@@ -102,7 +104,7 @@ def pull():
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", nargs="?", default="deploy", choices=["deploy", "status", "pull", "set-password", "claude-login"])
+    ap.add_argument("cmd", nargs="?", default="deploy", choices=["deploy", "status", "pull", "set-password", "claude-login", "worker-setup"])
     ap.add_argument("--setup", action="store_true")
     ap.add_argument("--with-data", action="store_true")
     ap.add_argument("--skip-checks", action="store_true")
@@ -114,6 +116,14 @@ def main():
         status()
     elif a.cmd == "pull":
         pull()
+    elif a.cmd == "worker-setup":
+        out = ssh(f"sudo -u adexhq env HQ_DB={BASE}/data/hq.sqlite python3 {BASE}/app/server/hq.py worker-token --name pc")
+        tok = out.strip().splitlines()[-1].strip() if out.strip() else ""
+        if len(tok) < 30:
+            sys.exit("worker token was not created")
+        f = HQ / "worker" / ".token"
+        f.write_text(tok, encoding="utf-8")
+        print(f"worker token saved to {f} (not shown). Start the worker: adex-hq\worker\start_worker.bat")
     elif a.cmd == "set-password":
         email = a.email or "you@example.com"
         print("Run this yourself (it asks for the password on the VPS; it is stored hashed, never shown):\n")

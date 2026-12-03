@@ -7,3 +7,5 @@ data/
 __pycache__/
 *.tsbuildinfo
 vps-pull/
+worker/.token
+worker/worker.log
