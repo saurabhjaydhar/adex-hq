@@ -1,9 +1,11 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 
-// PWA plugin is added when the app is deployed to the VPS (step 5).
-// /api/ge → Growth Engine (python ge.py serve) while developing on the PC.
+// PWA plugin is added when the app is deployed to the VPS.
+// Dev: every /api call goes to HQ core (python server/hq.py serve --dev, port 8790), which checks the workspace
+// and forwards /api/ge/* to Growth Engine (python growth-engine/ge.py serve, port 8787).
 export default defineConfig({
   plugins: [react()],
-  server: { proxy: { "/api/ge": { target: "http://127.0.0.1:8787", rewrite: (p) => p.replace(/^\/api\/ge/, "/api") } } },
+  // changeOrigin false keeps Host = the page's host, so HQ core's same-origin check on POSTs passes.
+  server: { proxy: { "/api": { target: "http://127.0.0.1:8790", changeOrigin: false } } },
 });

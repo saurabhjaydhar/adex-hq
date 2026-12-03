@@ -121,3 +121,9 @@ table.t td{padding:9px 8px;border-bottom:1px solid var(--line);vertical-align:to
 .stp b{display:block;font-size:13.5px} .stp small{display:block;color:var(--mut);font-size:12px} .stp .who{font:700 11px system-ui;white-space:nowrap}
 
 .pks{grid-template-columns:repeat(5,minmax(0,1fr))} @media (max-width:1300px){.pks{grid-template-columns:repeat(3,minmax(0,1fr))}} @media (max-width:860px){.pks{grid-template-columns:minmax(0,1fr)}}
+.inp{width:100%;background:#0d0d10;border:1px solid var(--line);border-radius:10px;padding:9px 10px;color:var(--txt);font:inherit}
+.inp:focus{outline:none;border-color:#4a4a55}
+.login{min-height:100vh;display:grid;place-items:center;padding:20px} .login .card{width:360px;max-width:100%}
+code{background:var(--s2);padding:1px 5px;border-radius:5px;font-size:12px}
+
+.btn:disabled,.stopall:disabled{opacity:.4;cursor:not-allowed}
