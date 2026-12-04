@@ -82,6 +82,67 @@ export function Empty({ title, children }: { title: string; children?: ReactNode
   return <div className="empty"><b>{title}</b>{children}</div>;
 }
 
+/** Tiny safe Markdown view for engine drafts (headings, lists, bold, code, links as text) — no HTML injection. */
+function inline(t: string, key: string): ReactNode[] {
+  return t.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).map((x, i) =>
+    x.startsWith("**") && x.endsWith("**") && x.length > 4 ? <b key={key + i}>{x.slice(2, -2)}</b>
+      : x.startsWith("`") && x.endsWith("`") && x.length > 2 ? <code key={key + i}>{x.slice(1, -1)}</code> : x);
+}
+export function Md({ text }: { text: string }) {
+  const out: ReactNode[] = [];
+  let list: { ordered: boolean; items: string[] } | null = null;
+  let para: string[] = [];
+  let table: string[][] | null = null;
+  const cells = (l: string) => l.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+  const flush = () => {
+    if (table) {
+      const [head, ...rows] = table, k = out.length;
+      out.push(<div className="tbl" key={`t${k}`}><table><thead><tr>{head.map((c, i) => <th key={i}>{inline(c, `th${k}-${i}`)}</th>)}</tr></thead>
+        <tbody>{rows.map((r, j) => <tr key={j}>{r.map((c, i) => <td key={i}>{inline(c, `td${k}-${j}-${i}`)}</td>)}</tr>)}</tbody></table></div>);
+      table = null;
+    }
+    if (para.length) { out.push(<p key={`p${out.length}`}>{inline(para.join(" "), `p${out.length}`)}</p>); para = []; }
+    if (list) {
+      const items = list.items.map((x, i) => <li key={i}>{inline(x, `l${out.length}-${i}`)}</li>);
+      out.push(list.ordered ? <ol key={`o${out.length}`}>{items}</ol> : <ul key={`u${out.length}`}>{items}</ul>);
+      list = null;
+    }
+  };
+  let fence: string[] | null = null;
+  for (const raw of text.replace(/<!--[\s\S]*?-->/g, "").split("\n")) {
+    const l = raw.trimEnd();
+    if (/^\s*```/.test(l)) {
+      if (fence) { out.push(<pre key={`f${out.length}`}>{fence.join("\n")}</pre>); fence = null; } else { flush(); fence = []; }
+      continue;
+    }
+    if (fence) { fence.push(raw); continue; }
+    const h = /^(#{1,4})\s+(.*)/.exec(l), ul = /^\s*[-*•]\s+(.*)/.exec(l), ol = /^\s*\d+[.)]\s+(.*)/.exec(l);
+    if (!l.trim()) { flush(); continue; }
+    if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(l)) { flush(); out.push(<hr key={`r${out.length}`} />); continue; }
+    if (h) { flush(); const n = h[1].length; out.push(n === 1 ? <h3 key={out.length}>{inline(h[2], `h${out.length}`)}</h3> : <h4 key={out.length}>{inline(h[2], `h${out.length}`)}</h4>); continue; }
+    if (/^\s*\|/.test(l)) {
+      if (/^\s*\|?[\s:|-]+$/.test(l) && l.includes("-")) continue;  // divider row
+      if (!table) flush();
+      (table ??= []).push(cells(l));
+      continue;
+    }
+    if (table) flush();
+    if (ul || ol) {
+      if (para.length) flush();
+      const ordered = !!ol;
+      if (list && list.ordered !== ordered) flush();
+      if (!list) list = { ordered, items: [] };
+      list.items.push((ul ?? ol)![1]);
+      continue;
+    }
+    if (list) flush();
+    para.push(l);
+  }
+  flush();
+  if (fence) out.push(<pre key="fend">{(fence as string[]).join("\n")}</pre>);
+  return <div className="mdv">{out}</div>;
+}
+
 export const ago = (iso: string) => {
   const s = (Date.now() - new Date(iso).getTime()) / 1000;
   if (s < 60) return "now";

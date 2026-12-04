@@ -20,8 +20,11 @@ import mimetypes
 import os
 import re
 import secrets
+import shutil
 import sqlite3
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -46,7 +49,21 @@ JOB_KINDS = {  # the ONLY things a Studio Worker will ever run (fixed commands l
     "render_draft": "Draft render",
     "render_final": "Final render + mix + mux → versions/vN",
     "review_pack": "Review pack for the reviewer model",
+    "edit_session": "Headless edit (Claude Code) → draft",
 }
+# ---- engine steps (M2b): who=engine steps run here on the VPS through headless `claude -p` (subscription) or the
+# Growth Engine. kind: draft / draft:opus (Claude writes the deliverable) · ge:<stage> (Growth Engine) · manual
+# (needs connected accounts, M5 — done by hand for now). They only write drafts: nothing spends, posts or messages.
+CLAUDE_CMD = json.loads(os.environ["HQ_CLAUDE_CMD"]) if os.environ.get("HQ_CLAUDE_CMD") else None
+GE_DIR = Path(os.environ.get("HQ_GE_DIR", Path(__file__).resolve().parent.parent.parent / "growth-engine"))
+ENGINE_TIMEOUT = int(os.environ.get("HQ_ENGINE_TIMEOUT", 1800))
+ENGINE_PAR = max(1, int(os.environ.get("HQ_ENGINE_PAR", 2)))
+ENGINE_PROMPT = Path(__file__).resolve().parent / "prompts" / "engine.md"
+ENGINE_TOOLS = "Read,Glob,Grep,WebSearch,WebFetch"
+GE_STAGES = ["classify", "brief", "market", "funnel", "ads", "landing", "leads"]
+RUNNING = {}  # run_id -> {"proc": Popen | None, "kill": Event}
+RUN_LOCK = threading.Lock()
+STEP_LOCK = threading.RLock()  # step changes come from HTTP threads, the engine and the worker API
 WORKER_ONLINE_S = 40
 MAX_UPLOAD = 200 * 1024 * 1024
 LOGIN_FAILS = {}  # ip -> [timestamps]; 5 failures in 10 min = locked for 10 min
@@ -84,6 +101,9 @@ CREATE TABLE IF NOT EXISTS workers(id INTEGER PRIMARY KEY, workspace_id TEXT, na
   last_seen REAL, info TEXT, created TEXT);
 CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, workspace_id TEXT, project_id INTEGER, kind TEXT, status TEXT,
   params TEXT, progress INTEGER, message TEXT, worker TEXT, created TEXT, started TEXT, ended TEXT, result TEXT);
+CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY, workspace_id TEXT, step_id INTEGER, project_id INTEGER, kind TEXT,
+  status TEXT, note TEXT, redo INTEGER, created TEXT, started TEXT, ended TEXT, out TEXT, error TEXT, usd REAL, secs INTEGER);
+CREATE INDEX IF NOT EXISTS run_step ON runs(step_id, status);
 CREATE INDEX IF NOT EXISTS ev_ws ON events(workspace_id, id);
 CREATE INDEX IF NOT EXISTS job_ws ON jobs(workspace_id, status);
 CREATE INDEX IF NOT EXISTS act_ws ON actions(workspace_id, status);
@@ -122,12 +142,30 @@ def ex(sql, *a):
     return db().execute(sql, a).lastrowid
 
 
+def exn(sql, *a):
+    """Like ex() but returns the number of changed rows (for compare-and-set updates)."""
+    return db().execute(sql, a).rowcount
+
+
 # ---------------------------------------------------------------- setup
 def migrate():
     cols = [r["name"] for r in q("PRAGMA table_info(projects)")]
     if "rs_path" not in cols:
         ex("ALTER TABLE projects ADD COLUMN rs_path TEXT DEFAULT ''")
     ex("UPDATE modules SET loc='VPS' WHERE id IN ('ge','adex') AND loc!='VPS'")  # both run on the VPS since 3 Dec
+    if "kind" not in [r["name"] for r in q("PRAGMA table_info(steps)")]:
+        ex("ALTER TABLE steps ADD COLUMN kind TEXT DEFAULT ''")
+    if "ge_slug" not in [r["name"] for r in q("PRAGMA table_info(clients)")]:
+        ex("ALTER TABLE clients ADD COLUMN ge_slug TEXT DEFAULT ''")
+    # M2b: catalog steps carry an engine kind → refresh every workspace's service workflows + backfill open steps
+    cat = json.loads(CATALOG.read_text(encoding="utf-8"))
+    kinds = {(s["sid"], st[0]): (st[2] if len(st) > 2 else "") for s in cat["services"] for st in s["steps"]}
+    for w in q("SELECT id FROM workspaces"):
+        for s in cat["services"]:
+            ex("UPDATE services SET steps=? WHERE workspace_id=? AND sid=?", json.dumps(s["steps"]), w["id"], s["sid"])
+    for st in q("SELECT s.id, s.name, p.sid FROM steps s JOIN projects p ON p.id=s.project_id "
+                "WHERE s.who='engine' AND (s.kind IS NULL OR s.kind='')"):
+        ex("UPDATE steps SET kind=? WHERE id=?", kinds.get((st["sid"], st["name"])) or "draft", st["id"])
 
 
 def init_db(ws=OWNER_WS, name="Adex"):
@@ -258,8 +296,16 @@ def run_handler(ws, a):
     payload = json.loads(a.get("payload") or "{}")
     if payload.get("queue_job"):
         j = payload["queue_job"]
+        if j["kind"] == "edit_session" and not edit_step_now(int(j["project_id"])):
+            event(ws, "rs", "blocked", "Headless edit skipped — the Edit step is not current any more", a["title"])
+            return True
         queue_job(ws, int(j["project_id"]), j["kind"], j.get("params"))
     return True
+
+
+def edit_step_now(pid):
+    st = q1("SELECT * FROM steps WHERE project_id=? AND state='now'", pid)
+    return st if st and st["who"] == "pc" and st["name"].lower().startswith("edit") else None
 
 
 def scheduler(stop_evt):
@@ -348,9 +394,10 @@ def create_order(ws, b):
         title = s["name"] + (f" × {x['label']}" if x["label"] not in ("1", "") else "")
         pid = ex("INSERT INTO projects(workspace_id,client_id,order_id,sid,title,qty,due,status,created) "
                  "VALUES(?,?,?,?,?,?,?,?,?)", ws, cid, oid, s["sid"], title, x["qty"], b.get("due") or "", "active", now())
-        for i, (name, who) in enumerate(s["steps"]):
-            ex("INSERT INTO steps(project_id,idx,name,who,state,note,updated) VALUES(?,?,?,?,?,?,?)",
-               pid, i, name, who, "now" if i == 0 else "todo", "", now())
+        for i, st in enumerate(s["steps"]):
+            name, who, kind = st[0], st[1], (st[2] if len(st) > 2 else ("draft" if st[1] == "engine" else ""))
+            ex("INSERT INTO steps(project_id,idx,name,who,state,note,updated,kind) VALUES(?,?,?,?,?,?,?,?)",
+               pid, i, name, who, "now" if i == 0 else "todo", "", now(), kind)
         pids.append(pid)
     event(ws, "adex", "done", f"New order: {client}", f"{kind} {ref} · {len(pids)} projects · ₹{total:,}")
     return {"order_id": oid, "projects": pids, "total": total}
@@ -362,10 +409,30 @@ def project_rows(ws, pid=None):
     rows = q(sql, ws, pid) if pid else q(sql, ws)
     for r in rows:
         r["steps"] = q("SELECT * FROM steps WHERE project_id=? ORDER BY idx", r["id"])
+        for st in r["steps"]:
+            st["run"] = q1("SELECT id,status,error,ended,usd,secs,redo,note,out FROM runs WHERE step_id=? "
+                           "ORDER BY id DESC LIMIT 1", st["id"]) if st["who"] == "engine" else None
+            if st["run"]:
+                st["run"]["has_out"] = bool(st["run"].pop("out"))
+            st["draft"] = q1("SELECT id,ended,secs FROM runs WHERE step_id=? AND status='done' AND out IS NOT NULL "
+                             "ORDER BY id DESC LIMIT 1", st["id"]) if st["who"] == "engine" else None
     return rows
 
 
 def update_step(ws, step_id, state, note=""):
+    with STEP_LOCK:
+        return _update_step(ws, step_id, state, note)
+
+
+def withdraw_edit_offers(ws, pid, why):
+    payload = json.dumps({"queue_job": {"project_id": pid, "kind": "edit_session"}})
+    n = exn("UPDATE actions SET status='cancelled', decided=?, note=? WHERE workspace_id=? AND payload=? "
+            "AND status IN ('pending','needs_you')", now(), why, ws, payload)
+    if n:
+        event(ws, "rs", "blocked", "Headless edit offer withdrawn", why)
+
+
+def _update_step(ws, step_id, state, note=""):
     s = q1("SELECT s.*, p.workspace_id, p.title, p.id AS pid FROM steps s JOIN projects p ON p.id=s.project_id "
            "WHERE s.id=?", step_id)
     if not s or s["workspace_id"] != ws:
@@ -374,18 +441,396 @@ def update_step(ws, step_id, state, note=""):
         raise ValueError("bad state")
     if state == "done" and s["state"] != "now":
         raise ValueError("this step is not the current one any more — refresh")
+    if state == "done" and s["who"] == "you" and "approv" in s["name"].lower() and len(note.split()) < 2:
+        raise ValueError("approvals need your own words in the note (2+ words)")
     ex("UPDATE steps SET state=?, note=COALESCE(NULLIF(?, ''), note), updated=? WHERE id=?", state, note, now(), step_id)
     if state == "done":
         nxt = q1("SELECT id FROM steps WHERE project_id=? AND idx>? AND state='todo' ORDER BY idx LIMIT 1",
                  s["pid"], s["idx"])
         if nxt:
             ex("UPDATE steps SET state='now', updated=? WHERE id=?", now(), nxt["id"])
+            offer_edit_session(ws, s["pid"])
         else:
             ex("UPDATE projects SET status='done' WHERE id=?", s["pid"])
         event(ws, "adex", "done", f"{s['title']}: {s['name']} done", note)
+        if s["who"] == "pc":
+            withdraw_edit_offers(ws, s["pid"], f"{s['name']} is done")
         prj = q1("SELECT rs_path FROM projects WHERE id=?", s["pid"])
         if s["who"] == "pc" and s["name"].lower().startswith("edit") and prj and prj["rs_path"]:
             queue_job(ws, s["pid"], "proofs", note="edit marked done")
+
+
+# ---------------------------------------------------------------- engine steps (M2b)
+def claude_cmd():
+    if CLAUDE_CMD:
+        return list(CLAUDE_CMD)
+    return [shutil.which("claude") or str(Path.home() / ".local" / "bin" / "claude")]
+
+
+def queue_run(ws, step_id, note="", auto=False):
+    s = q1("SELECT s.*, p.workspace_id, p.title, p.status AS pstatus FROM steps s JOIN projects p ON p.id=s.project_id "
+           "WHERE s.id=?", step_id)
+    if not s or s["workspace_id"] != ws:
+        raise LookupError("no such step")
+    kind = s.get("kind") or ""
+    if s["who"] != "engine" or not kind.startswith(("draft", "ge:")):
+        raise ValueError("this step is not run by the engine (do it by hand and mark it done)")
+    if s["state"] not in ("now", "done"):
+        raise ValueError("this step has not started yet")
+    with RUN_LOCK:
+        if q1("SELECT id FROM runs WHERE step_id=? AND status IN ('queued','running')", step_id):
+            raise ValueError("the engine is already on this step")
+        redo = int(s["state"] == "done")
+        rid = ex("INSERT INTO runs(workspace_id,step_id,project_id,kind,status,note,redo,created) VALUES(?,?,?,?,?,?,?,?)",
+                 ws, step_id, s["project_id"], kind, "queued", note[:2000], redo, now())
+    event(ws, "adex", "auto", f"Engine {'redo' if redo else 'started' if auto else 'queued'}: {s['name']}", s["title"])
+    return rid
+
+
+def engine_held(ws):
+    ap = get_setting(ws, "autopilot", {})
+    m = ap.get("modules", {}).get("adex", {})
+    return bool(ap.get("stopped") or m.get("paused") or not entitled(ws, "adex")), m.get("mode", "assist")
+
+
+def kill_tree(p):
+    """claude starts child processes: kill its whole group (POSIX) / tree (Windows)."""
+    if p.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True, timeout=20)
+        else:
+            import signal
+            os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        try:
+            p.kill()
+        except OSError:
+            pass
+
+
+def _kill_proc(rid):
+    with RUN_LOCK:
+        ctl = RUNNING.get(rid)
+    if ctl:
+        ctl["kill"].set()
+        p = ctl.get("proc")
+        if p:
+            kill_tree(p)
+
+
+def kill_run(rid, why="stopped from HQ"):
+    """You pressed Stop on this step: it ends as cancelled (Retry starts it again)."""
+    with RUN_LOCK:
+        ex("UPDATE runs SET status='cancelled', ended=?, error=? WHERE id=? AND status IN ('queued','running')",
+           now(), why, rid)
+    _kill_proc(rid)
+
+
+def hold_run(rid):
+    """Stop all / Adex paused: the running step is killed and goes back to the queue — it restarts after resume."""
+    with RUN_LOCK:
+        ex("UPDATE runs SET status='queued', started=NULL WHERE id=? AND status='running'", rid)
+    _kill_proc(rid)
+
+
+def engine_tick():
+    for ws in [r["id"] for r in q("SELECT id FROM workspaces")]:
+        held, mode = engine_held(ws)
+        if held:
+            running = q("SELECT id FROM runs WHERE workspace_id=? AND status='running'", ws)
+            for r in running:
+                hold_run(r["id"])
+            if running:
+                event(ws, "adex", "blocked", f"Engine held ({len(running)} step{'s' if len(running) > 1 else ''})",
+                      "Stop all / Adex paused — restarts when you resume")
+            continue
+        if mode == "manual":
+            continue
+        # every engine step gets ONE automatic run; after a failure or a cancel you press Retry
+        for st in q("SELECT s.id FROM steps s JOIN projects p ON p.id=s.project_id WHERE p.workspace_id=? "
+                    "AND p.status='active' AND s.state='now' AND s.who='engine' "
+                    "AND (s.kind LIKE 'draft%' OR s.kind LIKE 'ge:%') "
+                    "AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.step_id=s.id AND r.redo=0)", ws):
+            try:
+                queue_run(ws, st["id"], auto=True)
+            except (ValueError, LookupError):
+                pass
+
+
+def engine_loop(stop_evt):
+    while not stop_evt.wait(4):
+        try:
+            engine_tick()
+        except Exception as e:  # never let the loop die
+            print("engine:", e, file=sys.stderr)
+
+
+def claim_run():
+    with RUN_LOCK:
+        for r in q("SELECT * FROM runs WHERE status='queued' ORDER BY id"):
+            if r["id"] in RUNNING or engine_held(r["workspace_id"])[0]:  # held run whose old attempt still unwinds
+                continue
+            if not exn("UPDATE runs SET status='running', started=? WHERE id=? AND status='queued'", now(), r["id"]):
+                continue
+            RUNNING[r["id"]] = {"proc": None, "kill": threading.Event()}
+            return r
+    return None
+
+
+def engine_worker(stop_evt):
+    while not stop_evt.wait(2):
+        try:
+            r = claim_run()
+        except Exception as e:
+            print("engine claim:", e, file=sys.stderr)
+            continue
+        if r:
+            execute_run(r)
+
+
+def execute_run(r):
+    ctl = RUNNING.setdefault(r["id"], {"proc": None, "kill": threading.Event()})
+    t0 = time.time()
+    try:
+        text, usd = (run_ge if r["kind"].startswith("ge:") else run_draft)(r, ctl)
+        if ctl["kill"].is_set():
+            raise InterruptedError("stopped from HQ")
+        run_done(r, text, usd, int(time.time() - t0))
+    except Exception as e:
+        st = "cancelled" if ctl["kill"].is_set() else "failed"
+        msg = "stopped from HQ" if st == "cancelled" else f"{type(e).__name__}: {e}"[:400]
+        ex("UPDATE runs SET status=?, ended=?, error=?, secs=? WHERE id=? AND status='running'",
+           st, now(), msg, int(time.time() - t0), r["id"])
+        if st == "failed":
+            prj = q1("SELECT title FROM projects WHERE id=?", r["project_id"]) or {"title": "?"}
+            event(r["workspace_id"], "adex", "alert", "Engine step FAILED", f"{prj['title']} · {msg[:120]}")
+            notify(r["workspace_id"], f"Adex HQ · Engine step failed\n{prj['title']}\n{msg[:200]}")
+    finally:
+        with RUN_LOCK:
+            if RUNNING.get(r["id"]) is ctl:  # a held run may already be claimed again after resume
+                RUNNING.pop(r["id"], None)
+
+
+def run_out_path(ws, rid):
+    return FILES / ws / "runs" / f"{int(rid)}.md"
+
+
+def run_output(ws, rid):
+    p = run_out_path(ws, rid)
+    return p.read_text(encoding="utf-8") if p.is_file() else ""
+
+
+def run_done(r, text, usd, secs):
+    ws = r["workspace_id"]
+    out = run_out_path(ws, r["id"])
+    with RUN_LOCK:  # a Stop / Stop all that landed meanwhile wins: nothing is saved, the step does not move
+        ctl = RUNNING.get(r["id"])
+        if (ctl and ctl["kill"].is_set()) or not exn(
+                "UPDATE runs SET status='done', ended=?, out=?, usd=?, secs=? WHERE id=? AND status='running'",
+                now(), out.name, usd, secs, r["id"]):
+            return
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(text, encoding="utf-8")
+    s = q1("SELECT s.*, p.title, c.name AS client FROM steps s JOIN projects p ON p.id=s.project_id "
+           "JOIN clients c ON c.id=p.client_id WHERE s.id=?", r["step_id"])
+    if not s:
+        return
+    with STEP_LOCK:  # the draft is saved; moving the workflow on must never turn into a false "FAILED"
+        cur = q1("SELECT state FROM steps WHERE id=?", s["id"])
+        advance = bool(not r["redo"] and cur and cur["state"] == "now")
+        if advance:
+            update_step(ws, s["id"], "done", f"by the engine in {max(1, round(secs / 60))} min")
+    if advance:
+        nxt = q1("SELECT * FROM steps WHERE project_id=? AND state='now'", s["project_id"])
+        if nxt and nxt["who"] == "you":
+            notify(ws, f"Adex HQ · Draft ready → needs you\n{s['client']}: {nxt['name']}\n({s['title']})")
+    else:
+        event(ws, "adex", "done", f"Engine {'redo ' if r['redo'] else ''}draft ready: {s['name']}", s["title"])
+
+
+def clip(t, n):
+    t = (t or "").strip()
+    return t if len(t) <= n else t[:n] + "\n…(cut)"
+
+
+def engine_prompt(r):
+    ws = r["workspace_id"]
+    s = q1("SELECT * FROM steps WHERE id=?", r["step_id"])
+    prj = q1("SELECT p.*, c.name AS client, c.industry, c.website, c.location, c.notes AS cnotes FROM projects p "
+             "JOIN clients c ON c.id=p.client_id WHERE p.id=?", r["project_id"])
+    svc = q1("SELECT * FROM services WHERE workspace_id=? AND sid=?", ws, prj["sid"]) or {"name": prj["sid"]}
+    steps = q("SELECT * FROM steps WHERE project_id=? ORDER BY idx", prj["id"])
+    flow = "\n".join(f"{x['idx'] + 1}. {x['name']} ({x['who']}{', done' if x['state'] == 'done' else ''})"
+                     + ("   <- THIS STEP" if x["id"] == s["id"] else "") for x in steps)
+    earlier = []
+    for x in steps:
+        if x["idx"] >= s["idx"]:
+            break
+        lr = q1("SELECT id FROM runs WHERE step_id=? AND status='done' ORDER BY id DESC LIMIT 1", x["id"])
+        body = clip(run_output(ws, lr["id"]), 8000) if lr else ""
+        if body or x["note"]:
+            earlier.append(f"## {x['name']} ({x['who']})\n" + (f"Note: {x['note']}\n" if x["note"] else "") + body)
+    other = []
+    for o in q("SELECT r.id, p.title, st.name FROM runs r JOIN projects p ON p.id=r.project_id "
+               "JOIN steps st ON st.id=r.step_id WHERE p.client_id=? AND p.id!=? AND r.status='done' "
+               "ORDER BY r.id DESC LIMIT 4", prj["client_id"], prj["id"]):
+        other.append(f"## {o['title']} · {o['name']}\n{clip(run_output(ws, o['id']), 3000)}")
+    card = (("Name", prj["client"]), ("Industry", prj["industry"]), ("Website", prj["website"]),
+            ("Location", prj["location"]), ("Notes", prj["cnotes"]), ("Due", prj["due"]))
+    pb = GE_DIR / "playbooks"
+    parts = [
+        f"# Task\nWrite the deliverable for the step **{s['name']}** of the project **{prj['title']}** "
+        f"(service: {svc['name']}).\n\nWorkflow of this project:\n{flow}",
+        "# Client\n" + "\n".join(f"* {k}: {v}" for k, v in card if v),
+        f"# Owner note for this run (follow it)\n{r['note']}" if r.get("note") else "",
+        ("# Earlier steps of this project\n" + "\n\n".join(earlier)) if earlier else "",
+        ("# Other work already done for this client\n" + "\n\n".join(other)) if other else "",
+        "# Playbooks\nFolder `playbooks/` in your working directory (README.md, archetypes/, industries/, channels/) — "
+        "read the ones that fit before writing." if pb.is_dir() else "",
+        "Write the deliverable now (Markdown only).",
+    ]
+    return "\n\n".join(x for x in parts if x)
+
+
+def run_draft(r, ctl):
+    wd = Path(tempfile.mkdtemp(prefix=f"hqrun{int(r['id'])}_"))  # outside the data folder; private per attempt
+    cmd = claude_cmd() + ["-p", "--restricted", "--output-format", "json", "--model", "opus" if r["kind"].endswith(":opus") else "sonnet",
+                          "--tools", ENGINE_TOOLS, "--allowedTools", ENGINE_TOOLS,
+                          "--system-prompt", ENGINE_PROMPT.read_text(encoding="utf-8"),
+                          "--setting-sources", "", "--strict-mcp-config", "--max-turns", "40"]
+    if (GE_DIR / "playbooks").is_dir():  # a private copy inside the working dir: always readable under --restricted
+        shutil.copytree(GE_DIR / "playbooks", wd / "playbooks", ignore=shutil.ignore_patterns("_drafts", "*.py"))
+    prompt = engine_prompt(r)
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            encoding="utf-8", errors="replace", cwd=wd, start_new_session=os.name != "nt",
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    ctl["proc"] = proc
+    if ctl["kill"].is_set():  # Stop pressed between claim and start
+        kill_tree(proc)
+    try:
+        out, err = proc.communicate(prompt, timeout=ENGINE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        kill_tree(proc)
+        try:
+            proc.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            pass
+        raise TimeoutError(f"the engine took more than {ENGINE_TIMEOUT // 60} min")
+    finally:
+        shutil.rmtree(wd, ignore_errors=True)
+    if ctl["kill"].is_set():
+        raise InterruptedError("stopped from HQ")
+    try:
+        j = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}
+    except ValueError:
+        j = {}
+    text = (j.get("result") or "").strip()
+    if proc.returncode or j.get("is_error") or len(text) < 40:
+        raise RuntimeError(clip(text or err or f"claude exited {proc.returncode}", 300))
+    return text, j.get("total_cost_usd")
+
+
+def ge_call(path, body=None, timeout=20):
+    req = urllib.request.Request(GE_URL + path, data=json.dumps(body).encode() if body is not None else None,
+                                 method="POST" if body is not None else "GET", headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read() or b"{}")
+        except ValueError:
+            return e.code, {}
+    except (urllib.error.URLError, OSError):
+        return 503, {"error": "Growth Engine is not running"}
+
+
+def ge_slug_for(ws, client_id):
+    c = q1("SELECT * FROM clients WHERE id=? AND workspace_id=?", client_id, ws)
+    if c.get("ge_slug"):
+        return c["ge_slug"]
+    intake = q1("SELECT s.note FROM steps s JOIN projects p ON p.id=s.project_id WHERE p.client_id=? AND s.who='you' "
+                "AND s.name='Intake' AND s.state='done' ORDER BY s.id DESC LIMIT 1", client_id)
+    notes = "\n".join(x for x in (c["notes"], intake and intake["note"]) if x)
+    name = f"{c['name']} c{int(c['id'])}"  # client id in the name → its own GE product, even for same-named clients
+    code, b = ge_call("/api/new", {"name": name, "url": c["website"],
+                                   "oneliner": " · ".join(x for x in (c["industry"], c["location"]) if x), "notes": notes})
+    if code == 200 and b.get("slug"):
+        slug = b["slug"]
+    elif "already exists" in str(b.get("error", "")):  # same client id = this client's own product (DB restored)
+        slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    else:
+        raise RuntimeError(f"Growth Engine could not create the product: {b.get('error') or code}")
+    ex("UPDATE clients SET ge_slug=? WHERE id=?", slug, client_id)
+    return slug
+
+
+def run_ge(r, ctl):
+    ws, target = r["workspace_id"], r["kind"].split(":", 1)[1]
+    if not entitled(ws, "ge"):
+        raise PermissionError("Growth Engine is not in this workspace's plan — do this step by hand")
+    if target not in GE_STAGES:
+        raise ValueError(f"unknown Growth Engine stage {target}")
+    prj = q1("SELECT * FROM projects WHERE id=?", r["project_id"])
+    slug = ge_slug_for(ws, prj["client_id"])
+    deadline = time.time() + 2 * ENGINE_TIMEOUT
+    ran = []
+    for st in GE_STAGES[:GE_STAGES.index(target) + 1]:
+        code, d = ge_call(f"/api/product/{slug}")
+        if code != 200:
+            raise RuntimeError(f"Growth Engine product {slug} not readable ({code})")
+        force = bool(r["redo"]) and st == target
+        if d["stages"].get(st) == "done" and not force:
+            continue
+        while True:  # one GE job per product: wait while another stage runs
+            code, b = ge_call(f"/api/product/{slug}/run", {"stage": st, "force": force})
+            if code == 200:
+                break
+            if code != 409 or time.time() > deadline or ctl["kill"].wait(10):
+                raise RuntimeError(f"Growth Engine refused {st}: {b.get('msg') or b.get('error') or code}")
+        ran.append(st)
+        while True:
+            if ctl["kill"].wait(8):
+                ge_call(f"/api/product/{slug}/stop", {})
+                raise InterruptedError("stopped from HQ")
+            if time.time() > deadline:
+                ge_call(f"/api/product/{slug}/stop", {})
+                raise TimeoutError("Growth Engine took too long")
+            code, d = ge_call(f"/api/product/{slug}")
+            if code == 200 and not (d.get("job") or {}).get("running"):
+                break
+        if d["stages"].get(st) != "done":
+            raise RuntimeError(f"Growth Engine stage {st} ended as {d['stages'].get(st)} — open Growth → {d.get('name', slug)}")
+    code, d = ge_call(f"/api/product/{slug}")
+    d = d if code == 200 else {}
+    brief = d.get("brief") or {}
+    files = [f for f in (d.get("files") or []) if f.startswith("out/")][:20]
+    lines = [f"# Growth Engine · {target} — {d.get('name', slug)}", "",
+             f"Stages run now: {', '.join(ran) or 'none (already done)'}. The full plan, report and landing page are in "
+             f"**Growth → {d.get('name', slug)}**.", "", f"* Product: `{slug}`"]
+    if brief.get("oneliner"):
+        lines.append(f"* One-liner: {brief['oneliner']}")
+    lines += ["", "## Files", *[f"* {f}" for f in files]]
+    return "\n".join(lines) + f"\n\n<!-- ge:{slug} -->", (d.get("usage") or {}).get("usd")
+
+
+def offer_edit_session(ws, pid):
+    """The 'Edit on PC' step just started on a linked Reel Studio project → offer a headless edit (approve / autopilot)."""
+    prj = q1("SELECT * FROM projects WHERE id=? AND workspace_id=?", pid, ws)
+    st = q1("SELECT * FROM steps WHERE project_id=? AND state='now'", pid)
+    if not prj or not prj.get("rs_path") or not st or st["who"] != "pc" or not st["name"].lower().startswith("edit") \
+            or not entitled(ws, "rs"):
+        return None
+    payload = {"queue_job": {"project_id": pid, "kind": "edit_session"}}
+    if q1("SELECT id FROM actions WHERE workspace_id=? AND payload=? AND status IN ('pending','needs_you')",
+          ws, json.dumps(payload)) or \
+            q1("SELECT id FROM jobs WHERE project_id=? AND kind='edit_session' AND status IN ('queued','running')", pid):
+        return None
+    return create_action(ws, "rs", f"Headless edit on PC: {prj['title']}",
+                         "Claude Code edits the footage in raw/ up to a draft render (no final render, no posting); "
+                         "then the proofs come to you", payload=payload)
 
 
 # ---------------------------------------------------------------- Studio Worker jobs
@@ -401,8 +846,11 @@ def queue_job(ws, project_id, kind, params=None, note=""):
              ws, project_id, kind)
     if dup:
         return dup["id"]
+    base = {"rs_path": prj["rs_path"]}
+    if kind == "edit_session":
+        base["skill"] = "ad-edit" if prj["sid"] == "videoad" else "reel-edit"
     jid = ex("INSERT INTO jobs(workspace_id,project_id,kind,status,params,progress,message,created) VALUES(?,?,?,?,?,?,?,?)",
-             ws, project_id, kind, "queued", json.dumps({"rs_path": prj["rs_path"], **(params or {})}), 0, note, now())
+             ws, project_id, kind, "queued", json.dumps({**base, **(params or {})}), 0, note, now())
     event(ws, "rs", "auto", f"Queued for PC: {JOB_KINDS[kind]}", prj["title"])
     return jid
 
@@ -445,6 +893,12 @@ def job_finished(ws, job, ok, result, message):
     if job["kind"] == "proofs":
         create_action(ws, "rs", f"Proofs ready: {prj['title']}", "Look at the sheet; approve = start the final render",
                       payload={"queue_job": {"project_id": prj["id"], "kind": "render_final"}}, needs_you=True)
+    elif job["kind"] == "edit_session":
+        st = edit_step_now(prj["id"])
+        if st:
+            update_step(ws, st["id"], "done", f"headless edit done · {message[:120]}")  # -> proofs queued
+        else:
+            queue_job(ws, prj["id"], "proofs", note="after headless edit")
     elif job["kind"] == "render_final":
         queue_job(ws, prj["id"], "review_pack", {"video": result.get("final")}, "after final render")
         notify(ws, f"Adex HQ · Final render done: {prj['title']} ({result.get('version', '')})")
@@ -459,7 +913,16 @@ def tower(ws):
                 "JOIN clients c ON c.id=p.client_id WHERE p.workspace_id=? AND s.state='now' AND s.who='you' "
                 "AND p.status='active' ORDER BY p.id DESC", ws):
         needs.append({"type": "step", "id": st["id"], "module": "adex", "title": f"{st['client']}: {st['name']}",
-                      "detail": st["title"], "project_id": st["pid"]})
+                      "detail": st["title"], "project_id": st["pid"], "approval": "approv" in st["name"].lower()})
+    for st in q("SELECT s.*, p.title, p.id AS pid, c.name AS client, "
+                "(SELECT status FROM runs r WHERE r.step_id=s.id ORDER BY r.id DESC LIMIT 1) AS rstatus "
+                "FROM steps s JOIN projects p ON p.id=s.project_id JOIN clients c ON c.id=p.client_id "
+                "WHERE p.workspace_id=? AND s.state='now' AND s.who='engine' AND p.status='active' ORDER BY p.id DESC", ws):
+        if st["kind"] == "manual" or st["rstatus"] in ("failed", "cancelled"):
+            why = {"failed": " · engine failed — open to retry", "cancelled": " · engine stopped — open to retry"}.get(
+                st["rstatus"], " · by hand for now (accounts not connected)")
+            needs.append({"type": "step", "id": st["id"], "module": "adex", "title": f"{st['client']}: {st['name']}",
+                          "detail": st["title"] + why, "project_id": st["pid"], "open_only": True})
     pending = q("SELECT * FROM actions WHERE workspace_id=? AND status='pending' ORDER BY run_at", ws)
     for a in pending:
         a["left"] = max(0, int(a["run_at"] - time.time()))
@@ -475,7 +938,12 @@ def tower(ws):
             "kpi": {"clients": clients, "projects": {r["status"]: r["n"] for r in projects},
                     "ge_products": len(ge), "ge_running": sum(1 for p in ge if "running" in p["stages"].values()),
                     "needs": len(needs), "pending": len(pending)},
-            "ge_up": ge_up, "workers": workers_state(ws), "jobs": jobs_list(ws, 12)}
+            "ge_up": ge_up, "workers": workers_state(ws), "jobs": jobs_list(ws, 12),
+            "runs": q("SELECT r.id, r.status, r.kind, r.started, r.created, r.ended, r.error, r.project_id, s.name, p.title "
+                      "FROM runs r JOIN steps s ON s.id=r.step_id JOIN projects p ON p.id=r.project_id WHERE r.workspace_id=? "
+                      "AND (r.status IN ('queued','running') OR r.id IN (SELECT id FROM runs WHERE workspace_id=? "
+                      "ORDER BY id DESC LIMIT 4)) ORDER BY CASE r.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 "
+                      "ELSE 2 END, r.id DESC LIMIT 10", ws, ws)}
 
 
 # ---------------------------------------------------------------- HTTP
@@ -683,13 +1151,37 @@ class H(BaseHTTPRequestHandler):
             if path and (".." in path.split("/") or ":" in path or not re.fullmatch(r"[\w ./()-]+", path)):
                 raise ValueError("give the project folder relative to C:\\content-creation, e.g. creator/adex/projects/2026-12-03_name")
             ex("UPDATE projects SET rs_path=? WHERE id=? AND workspace_id=?", path, int(p[1]), ws)
+            if path:
+                offer_edit_session(ws, int(p[1]))
             return self.send(200, {"ok": True})
-        if len(p) == 2 and p[0] == "jobs" and method == "POST":  # cancel a queued job
-            ex("UPDATE jobs SET status='cancelled', ended=? WHERE id=? AND workspace_id=? AND status='queued'", now(), int(p[1]), ws)
-            return self.send(200, {"ok": True})
+        if len(p) == 2 and p[0] == "jobs" and method == "POST":  # cancel a queued or running job
+            n = exn("UPDATE jobs SET status='cancelled', ended=? WHERE id=? AND workspace_id=? AND status IN ('queued','running')",
+                    now(), int(p[1]), ws)
+            if n:
+                event(ws, "rs", "blocked", "You cancelled a PC job")
+            return self.send(200 if n else 409, {"ok": bool(n)})
         if len(p) == 2 and p[0] == "steps" and method == "POST":
             update_step(ws, int(p[1]), b.get("state", "done"), (b.get("note") or "").strip())
             return self.send(200, {"ok": True})
+        if len(p) == 3 and p[0] == "steps" and p[2] == "run" and method == "POST":  # run / retry / redo an engine step
+            return self.send(200, {"id": queue_run(ws, int(p[1]), (b.get("note") or "").strip())})
+        if len(p) == 3 and p[0] == "runs" and p[2] == "output":
+            r = q1("SELECT * FROM runs WHERE id=? AND workspace_id=?", int(p[1]), ws)
+            if not r:
+                return self.send(404, {"error": "not found"})
+            return self.send(200, {"id": r["id"], "status": r["status"], "text": run_output(ws, r["id"]),
+                                   "ended": r["ended"], "usd": r["usd"], "secs": r["secs"], "error": r["error"]})
+        if len(p) == 3 and p[0] == "runs" and p[2] == "cancel" and method == "POST":
+            if not q1("SELECT id FROM runs WHERE id=? AND workspace_id=? AND status IN ('queued','running')", int(p[1]), ws):
+                return self.send(409, {"error": "not running any more"})
+            kill_run(int(p[1]), "you cancelled")
+            event(ws, "adex", "blocked", "You cancelled an engine step")
+            return self.send(200, {"ok": True})
+        if len(p) == 3 and p[0] == "projects" and p[2] == "edit" and method == "POST":  # headless edit, your own tap
+            if not entitled(ws, "rs"):
+                return self.send(403, {"error": "Reel Studio module not in your plan"})
+            notes = (b.get("notes") or "").strip()[:2000]
+            return self.send(200, {"id": queue_job(ws, int(p[1]), "edit_session", {"notes": notes}, "started by you")})
         return self.send(404, {"error": "not found"})
 
     def ge_proxy(self, method, p, b):
@@ -725,8 +1217,9 @@ class H(BaseHTTPRequestHandler):
             j = q1("SELECT * FROM jobs WHERE workspace_id=? AND status='queued' ORDER BY id LIMIT 1", ws)
             if not j:
                 return self.send(200, {"job": None})
-            ex("UPDATE jobs SET status='running', worker=?, started=?, message='started' WHERE id=? AND status='queued'",
-               w["name"], now(), j["id"])
+            if not exn("UPDATE jobs SET status='running', worker=?, started=?, message='started' WHERE id=? "
+                       "AND status='queued'", w["name"], now(), j["id"]):
+                return self.send(200, {"job": None})  # cancelled (or claimed) in the meantime
             j["params"] = json.loads(j["params"] or "{}")
             event(ws, "rs", "auto", f"PC started: {JOB_KINDS.get(j['kind'], j['kind'])}", j["params"].get("rs_path", ""))
             return self.send(200, {"job": {k: j[k] for k in ("id", "kind", "params")}})
@@ -796,10 +1289,14 @@ class H(BaseHTTPRequestHandler):
 
 def serve(port, dev):
     init_db()
+    ex("UPDATE runs SET status='queued', started=NULL WHERE status='running'")  # cut by a restart/deploy → runs again
     H.dev = dev
     stop = threading.Event()
     threading.Thread(target=scheduler, args=(stop,), daemon=True).start()
     threading.Thread(target=ge_sync, args=(stop,), daemon=True).start()
+    threading.Thread(target=engine_loop, args=(stop,), daemon=True).start()
+    for _ in range(ENGINE_PAR):
+        threading.Thread(target=engine_worker, args=(stop,), daemon=True).start()
     if dev and BIND != "127.0.0.1":
         raise SystemExit("--dev (no login) is only allowed on 127.0.0.1")
     srv = ThreadingHTTPServer((BIND, port), H)

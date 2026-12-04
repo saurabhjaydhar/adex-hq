@@ -1,10 +1,11 @@
 import { useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, WHO, type Client, type Project, type Who } from "../api";
+import { api, autoStep, isApproval, WHO, type Client, type Project, type Step, type Who } from "../api";
 import { useHq } from "../App";
 import { Empty, Icon, Sheet, useIsDesktop } from "../ui";
 import { StudioPanel } from "./Studio";
+import { ApproveSheet, DraftSheet, EngineNow, RunChip } from "./Engine";
 
 const STATE_ICON = { done: "✓", now: "●", wait: "…", todo: "" } as const;
 type Filter = "active" | "you" | "done" | "clients";
@@ -53,18 +54,24 @@ function ProjectRow({ x, on }: { x: Project; on: boolean }) {
 function Detail({ p }: { p: Project }) {
   const { toast, ask } = useHq();
   const qc = useQueryClient();
+  const [approving, setApproving] = useState(false);
+  const [reading, setReading] = useState<Step | null>(null);
   const step = useMutation({
-    mutationFn: (id: number) => api(`/agency/steps/${id}`, { state: "done" }),
-    onSuccess: async () => { await qc.invalidateQueries(); toast("Step done"); },
+    mutationFn: (v: { id: number; note?: string }) => api(`/agency/steps/${v.id}`, { state: "done", note: v.note ?? "" }),
+    onSuccess: async () => { setApproving(false); await qc.invalidateQueries(); toast("Step done"); },
     onError: (e: Error) => toast(e.message),
   });
   const done = p.steps.filter((s) => s.state === "done").length;
   const pct = p.steps.length ? (100 * done) / p.steps.length : 0;
   const now = p.steps.find((s) => s.state === "now");
+  // the latest engine draft before the current step (what an approval is about)
+  const draftBefore = now ? [...p.steps].reverse().find((s) => s.idx < now.idx && s.who === "engine" && s.draft) : undefined;
+  const byHand = (s: Step) => s.who === "you" || (s.who === "engine" && !s.kind.startsWith("draft") && !s.kind.startsWith("ge:"));
   const markNow = async () => {
     if (!now) return;
-    if (now.who !== "you" && !(await ask({ title: `Mark “${now.name}” done yourself?`, body: `This step belongs to ${WHO[now.who].l}. Only mark it done if it is really finished.`, ok: "Mark done" }))) return;
-    step.mutate(now.id);
+    if (isApproval(now)) return setApproving(true);
+    if (!byHand(now) && !(await ask({ title: `Mark “${now.name}” done yourself?`, body: `This step belongs to ${WHO[now.who].l}. Only mark it done if it is really finished.`, ok: "Mark done" }))) return;
+    step.mutate({ id: now.id });
   };
   return (
     <div className="stack">
@@ -80,8 +87,14 @@ function Detail({ p }: { p: Project }) {
             <div className="l">NOW · <span style={{ color: WHO[now.who].c }}>{WHO[now.who].l.toUpperCase()}</span></div>
             <div className="n">{now.name}</div>
             {now.note && <div className="muted sm">{now.note}</div>}
-            <button className={`btn block ${now.who === "you" ? "pri" : ""}`} style={{ marginTop: 12 }} disabled={step.isPending} onClick={markNow}>
-              {now.who === "you" ? `Done: ${now.name}` : "Mark done manually"}</button>
+            {now.who === "engine" ? <EngineNow s={now} onMarkDone={markNow} busy={step.isPending} active={p.status === "active"} /> : <>
+              {now.who === "pc" && /^edit/i.test(now.name) && <p className="muted sm" style={{ margin: "6px 0 0" }}>{p.rs_path
+                ? "A headless Claude edit is offered on Home (or start it in the Reel Studio card below). When the edit is done, proofs start by themselves."
+                : "Link the Reel Studio project folder below to let Claude edit it on the PC."}</p>}
+              {draftBefore && isApproval(now) && <button className="btn block" style={{ marginTop: 12 }} onClick={() => setReading(draftBefore)}>Read the draft: {draftBefore.name}</button>}
+              <button className={`btn block ${now.who === "you" ? "pri" : ""}`} style={{ marginTop: 12 }} disabled={step.isPending} onClick={markNow}>
+                {isApproval(now) ? `Approve: ${now.name}` : now.who === "you" ? `Done: ${now.name}` : "Mark done manually"}</button>
+            </>}
           </div>
         ) : <div className="now"><div className="n">✓ All steps done</div></div>}
       </div>
@@ -93,13 +106,17 @@ function Detail({ p }: { p: Project }) {
           {p.steps.map((s) => (
             <div key={s.id} className={`st is-${s.state}`}>
               <span className="sd" style={{ borderColor: WHO[s.who].c, background: s.state === "done" ? WHO[s.who].c : undefined }}>{STATE_ICON[s.state]}</span>
-              <div className="grow"><b>{s.name}</b><small style={{ color: WHO[s.who].c }}>{WHO[s.who].l}{s.note ? <span className="muted"> · {s.note}</span> : null}</small></div>
+              <div className="grow"><b>{s.name}</b><small style={{ color: WHO[s.who].c }}>{WHO[s.who].l}<RunChip s={s} />{s.note ? <span className="muted"> · {s.note}</span> : null}</small></div>
+              {s.draft && <button className="btn sm open" onClick={() => setReading(s)}>Open</button>}
             </div>
           ))}
         </div>
       </div>
 
       {p.steps.some((s) => s.who === "pc") && <StudioPanel key={p.id} p={p} />}
+      {now && isApproval(now) && <ApproveSheet key={now.id} s={now} open={approving} onClose={() => setApproving(false)} busy={step.isPending}
+        draft={draftBefore} onApprove={(note) => step.mutate({ id: now.id, note })} />}
+      {reading && <DraftSheet s={p.steps.find((x) => x.id === reading.id) ?? reading} open onClose={() => setReading(null)} />}
     </div>
   );
 }
@@ -122,7 +139,8 @@ export default function Projects() {
     return sel ? <Detail p={sel} /> : <Empty title="Project not found"><button className="btn sm" style={{ marginTop: 10 }} onClick={() => nav("/projects")}>All projects</button></Empty>;
   }
 
-  const waiting = (x: Project) => x.status === "active" && x.steps.some((s) => s.state === "now" && s.who === "you");
+  const waiting = (x: Project) => x.status === "active" && x.steps.some((s) => s.state === "now" && (s.who === "you"
+    || (s.who === "engine" && (!autoStep(s) || s.run?.status === "failed" || s.run?.status === "cancelled"))));
   const shown = list.filter((x) => (client ? x.client_id === client : true)).filter((x) =>
     filter === "active" ? x.status === "active" : filter === "you" ? waiting(x) : filter === "done" ? x.status === "done" : true)
     .sort((a, b) => Number(waiting(b)) - Number(waiting(a)));

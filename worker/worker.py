@@ -8,11 +8,16 @@ project's tool folder, streams progress to the HQ feed, uploads the result (shee
   python adex-hq/worker/worker.py --once        # claim one job (if any), run it, exit
   python adex-hq/worker/worker.py --check       # config + HQ reachable + token valid, then exit
 
-Safety: only the 5 job kinds below exist. HQ sends a kind + a project folder; the folder must be inside
+Safety: only the 6 job kinds below exist. HQ sends a kind + a project folder; the folder must be inside
 REEL_WORKSPACE (C:\\content-creation) and contain a Reel Studio project. No other command can be run from HQ.
 Honours REEL_CONCURRENCY (default 50 %) and HQ "Stop all" / Reel Studio pause (the running job is stopped).
 Config: HQ_URL (default https://hq.189-72-147-188.sslip.io), token in adex-hq/worker/.token (deploy.py worker-setup).
 Stdlib only.
+
+M2b (4 Dec 2026) · edit_session = a headless Claude Code session (`claude -p`, his subscription) that edits the project
+with the Reel Studio pipeline up to a DRAFT render. Fixed prompt (below) + the owner's notes; tools limited to file
+edits inside the project, Reel Studio skills and `python` / `ffmpeg` / `ffprobe` commands. It never renders the
+final, posts, uploads or spends (no paid generation). HQ then queues proofs → your approval → final render.
 """
 import argparse
 import json
@@ -36,6 +41,66 @@ TOKEN_FILE = HERE / ".token"
 NAME = os.environ.get("WORKER_NAME", "pc")
 PY = sys.executable
 LOG = HERE / "worker.log"
+CLAUDE_CMD = json.loads(os.environ["WORKER_CLAUDE_CMD"]) if os.environ.get("WORKER_CLAUDE_CMD") else None
+SESSION_TIMEOUT = int(os.environ.get("WORKER_SESSION_TIMEOUT", 5 * 3600))
+# --restricted: user/project settings (their broad allow rules, extra dirs, hooks) are ignored, file tools are confined to
+# the project folder (+ read-only Reel Studio engine), and shell commands run only when they match ALLOW below.
+SESSION_TOOLS = "Read,Write,Edit,Glob,Grep,Skill,Agent,TodoWrite,Bash,PowerShell"
+SECRET_ENV = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL")
+KEEP_ENV = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY")  # the session's own Claude login, if it comes from env
+
+
+def posix_rule_path(p: Path):
+    """Claude Code matches Windows paths as /c/... ; '//' = absolute in permission rules."""
+    s = p.as_posix()
+    return "//" + (s[0].lower() + s[2:] if len(s) > 1 and s[1] == ":" else s.lstrip("/"))
+
+
+def session_rules():
+    pk = PACK.as_posix()
+    allow = []
+    for sh in ("Bash", "PowerShell"):
+        for py in ("python", "python3", "py"):
+            allow.append(f"{sh}({py} {pk}/tools/*)")  # $PACK forms are always denied by the CLI (unexpandable)
+        allow += [f"{sh}(ffprobe *)"]  # ffmpeg itself is run by the Reel Studio tools, not directly
+    deny = [f"{sh}(*{x}*)" for sh in ("Bash", "PowerShell")
+            for x in ("..", "curl", "wget", "Invoke-WebRequest", "git ", "toolvideo.py")]  # compound commands: each part is checked
+    # Edit(...) rules cover every file-writing tool. --restricted already blocks writes outside the project folder;
+    # these also keep the engine and the delivered versions/ and final/ untouched.
+    deny += [f"Edit({posix_rule_path(PACK)}/**)", "Edit(./versions/**)", "Edit(./final/**)",
+             "Edit(../versions/**)", "Edit(../final/**)"]
+    return allow, deny
+
+
+SKILLS = ("reel-edit", "ad-edit", "vlog-edit", "promo-edit")
+VIDEO_EXT = {".mp4", ".mov", ".m4v", ".mkv", ".mts", ".avi", ".webm"}
+SESSION_PROMPT = """You are running HEADLESS from Adex HQ: nobody is watching and nobody can answer questions.
+
+Project folder (Reel Studio project; footage in raw/, scripts / logos / references in reference/): {root}
+Task: edit this project with the Reel Studio pipeline (follow {pack}/docs/pipeline.md) using the reel-studio:{skill}
+skill — up to a DRAFT render.
+
+Rules
+* The workspace and channel rules are pasted at the end of this message. Channel rules win.
+* You can only touch files inside this project folder; the Reel Studio engine ({pack}) is read-only. Shell commands
+  run only as  python {pack}/tools/<tool>.py …  with that exact absolute path (skills write $PACK — replace it
+  yourself; $PACK, "..", and anything else are denied) or ffprobe. Never overwrite versions/ or final/ (also denied).
+* Never ask questions. Where intake would ask, pick the safest choice the rules allow and write every choice in
+  review/hq_session_notes.md under "Assumptions".
+* Never run the final render, never mux a final, never post, upload or send anything, never use paid generation
+  (genvideo / Google Flow / ElevenLabs / Omni / Higgsfield). If a visual needs it, leave a placeholder and list it
+  under "Needs Saurabh" in review/hq_session_notes.md.
+* Write only inside this project folder (shared assets may be read). Never overwrite versions/ or final/.
+* Do not skip asset-plan or cut-audit. The final review is done later by a DIFFERENT model — not by you.
+* Finish with: python {pack}/tools/precheck.py work/edit.json --json review/precheck.json, then a draft render
+  (python {pack}/tools/build.py work/edit.json --render --quality draft).
+* Your last message: 5–10 lines — what you did, the assumptions, what needs Saurabh.
+
+Owner notes for this edit (follow them): {notes}
+
+----- rules -----
+{rules}
+"""
 
 for s in (sys.stdout, sys.stderr):
     try:
@@ -78,7 +143,7 @@ class HQ:
 
 
 # ---------------------------------------------------------------- project + commands
-def tool_root(rs_path):
+def tool_root(rs_path, need_edit=True):
     """Validate the project folder (inside the workspace) and return where Reel Studio tools run."""
     p = (WORKSPACE / rs_path).resolve()
     if WORKSPACE not in p.parents or not p.is_dir():
@@ -86,7 +151,7 @@ def tool_root(rs_path):
     r = subprocess.run([PY, str(TOOLS / "layout.py"), "root", str(p)], capture_output=True, text=True,
                        encoding="utf-8", errors="replace")
     root = Path(r.stdout.strip().splitlines()[-1]) if r.returncode == 0 and r.stdout.strip() else p
-    if not (root / "work" / "edit.json").exists():
+    if need_edit and not (root / "work" / "edit.json").exists():
         raise RuntimeError(f"no work/edit.json in {root}")
     return root
 
@@ -125,6 +190,135 @@ def plan(kind, root, params):
             n += 1
         return [("review pack", [PY, t("review_pack.py"), edit, video, "-o", f"review/round_{n}"])]
     raise RuntimeError(f"unknown job kind {kind}")
+
+
+def claude_cmd():
+    if CLAUDE_CMD:
+        return list(CLAUDE_CMD)
+    exe = shutil.which("claude")
+    if not exe:
+        raise RuntimeError("claude CLI not found on PATH (Claude Code must be installed on this PC)")
+    return [exe]
+
+
+def has_footage(project, root):
+    for d in {project / "raw", root / "raw"}:
+        if d.is_dir() and any(f.suffix.lower() in VIDEO_EXT for f in d.rglob("*") if f.is_file()):
+            return True
+    return False
+
+
+def short_tool(block):
+    name, inp = block.get("name", "?"), block.get("input") or {}
+    detail = inp.get("command") or inp.get("skill") or inp.get("file_path") or inp.get("pattern") or inp.get("description") or ""
+    detail = Path(detail).name if name in ("Read", "Write", "Edit") and detail else str(detail)
+    return f"{name} {detail[:120]}".strip()
+
+
+def run_session(hq, job, stop_flag):
+    """Headless Claude Code edit up to a draft render. Returns (ok, message, result)."""
+    params = job["params"]
+    project = (WORKSPACE / params.get("rs_path", "")).resolve()
+    root = tool_root(params.get("rs_path", ""), need_edit=False)
+    if not has_footage(project, root):
+        return False, "no footage in raw/ yet — drop the clips there first", {}
+    skill = params.get("skill") if params.get("skill") in SKILLS else "reel-edit"
+    notes = str(params.get("notes") or "none")[:2000]
+    rules = []
+    parts = Path(params.get("rs_path", "")).parts
+    files = [WORKSPACE / "RULES.md"] + ([WORKSPACE / "assets" / "brand" / parts[1] / "RULES.md"] if len(parts) > 1 else [])
+    for f in files:
+        if f.is_file():
+            rules.append(f"## {f.relative_to(WORKSPACE)}\n{f.read_text(encoding='utf-8', errors='replace')[:15000]}")
+    prompt = SESSION_PROMPT.format(root=root.as_posix(), pack=PACK.as_posix(), ws=WORKSPACE.as_posix(), skill=skill, notes=notes,
+                                   rules="\n\n".join(rules) or "(none found)")
+    draft = root / "work" / "visual_draft.mp4"
+    draft_before = draft.stat().st_mtime if draft.exists() else 0
+    (root / "review").mkdir(exist_ok=True)
+    trace = root / "review" / f"hq_session_{job['id']}.jsonl"
+    summary = root / "review" / f"hq_session_{job['id']}.md"
+    allow, deny = session_rules()
+    cmd = claude_cmd() + ["-p", "--restricted", "--output-format", "stream-json", "--verbose", "--model", "opus",
+                          "--permission-mode", "acceptEdits", "--tools", SESSION_TOOLS, "--strict-mcp-config",
+                          "--plugin-dir", str(PACK), "--add-dir", str(PACK), "--max-turns", "400",
+                          "--allowedTools", *allow, "--disallowedTools", *deny]
+    # no API keys for paid generation in the session's environment
+    env = {k: v for k, v in os.environ.items() if k in KEEP_ENV or not any(x in k.upper() for x in SECRET_ENV)}
+    env.update(PACK=str(PACK), REEL_WORKSPACE=str(WORKSPACE), PYTHONUTF8="1",
+               REEL_CONCURRENCY=os.environ.get("REEL_CONCURRENCY", "50%"))
+    log(f"  headless {skill} session in {root}")
+    proc = subprocess.Popen(cmd, cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    proc.stdin.write(prompt)
+    proc.stdin.close()
+    t0, last_sent, turns, final = time.time(), 0.0, 0, None
+    def watch():  # Stop all / cancel / time limit → kill the session even while it is silent
+        while proc.poll() is None:
+            if stop_flag.wait(2) or time.time() - t0 > SESSION_TIMEOUT:
+                stop_flag.set()
+                kill(proc)
+                return
+    threading.Thread(target=watch, daemon=True).start()
+    try:
+        with open(trace, "w", encoding="utf-8") as tf:
+            for line in proc.stdout:
+                tf.write(line)
+                if stop_flag.is_set():
+                    kill(proc)
+                    break
+                try:
+                    m = json.loads(line)
+                except ValueError:
+                    continue
+                msg = None
+                if m.get("type") == "assistant":
+                    turns += 1
+                    for blk in (m.get("message") or {}).get("content") or []:
+                        if blk.get("type") == "tool_use":
+                            msg = short_tool(blk)
+                        elif blk.get("type") == "text" and blk.get("text", "").strip():
+                            msg = blk["text"].strip().splitlines()[0]
+                elif m.get("type") == "result":
+                    final = m
+                if msg and time.time() - last_sent > 5:
+                    mins = int((time.time() - t0) / 60)
+                    try:
+                        hq.call(f"/jobs/{job['id']}/progress", {"progress": 0, "message": f"{mins} min · turn {turns} · {msg[:200]}"})
+                    except (urllib.error.URLError, OSError):
+                        pass
+                    last_sent = time.time()
+        proc.wait()
+    finally:
+        if proc.poll() is None:
+            kill(proc)
+    if stop_flag.is_set():
+        return False, "stopped from HQ (or took longer than the time limit)", {}
+    if not final:
+        return False, f"session ended without a result (exit {proc.returncode}) — see review/{trace.name}", {}
+    text = str(final.get("result") or "").strip()
+    usd = final.get("total_cost_usd")
+    summary.write_text(f"# Headless edit · job {job['id']}\n\nskill: {skill} · turns: {final.get('num_turns')} · "
+                       f"minutes: {int((time.time() - t0) / 60)} · usd (subscription estimate): {usd}\n\n{text}\n",
+                       encoding="utf-8")
+    res = {"summary_local": str(summary), "turns": final.get("num_turns"), "usd": usd}
+    u = hq.upload(job["id"], summary)
+    if u:
+        res["summary"] = u
+    for name in ("hq_session_notes.md", "precheck.json"):
+        u = hq.upload(job["id"], root / "review" / name)
+        if u:
+            res[name.split(".")[0]] = u
+    if final.get("is_error") or final.get("subtype") not in (None, "success"):
+        return False, f"session error: {text[:200]}", res
+    if not (root / "work" / "edit.json").exists():
+        return False, "session finished but there is no work/edit.json", res
+    if not draft.exists() or draft.stat().st_mtime <= draft_before:
+        return False, "session finished without a new draft render (work/visual_draft.mp4)", res
+    u = hq.upload(job["id"], draft)
+    if u:
+        res["draft"] = u
+    return True, (text.splitlines() or ["draft ready"])[0][:200], res
 
 
 PCT = re.compile(r"(\d{1,3}(?:\.\d+)?)\s?%")
@@ -228,13 +422,16 @@ def run_job(hq, job, stop_flag, current):
     log(f"job #{job['id']} {job['kind']} · {job['params'].get('rs_path')}")
     ok, msg, res = False, "", {}
     try:
-        root = tool_root(job["params"].get("rs_path", ""))
-        ok, msg, tail = run_steps(hq, job, root, plan(job["kind"], root, job["params"]), stop_flag)
-        if ok:
-            res = finish_outputs(hq, job, root)
-            msg = f"done{' → ' + res['version'] if res.get('version') else ''}"
+        if job["kind"] == "edit_session":
+            ok, msg, res = run_session(hq, job, stop_flag)
         else:
-            res = {"log_tail": tail[-12:]}
+            root = tool_root(job["params"].get("rs_path", ""))
+            ok, msg, tail = run_steps(hq, job, root, plan(job["kind"], root, job["params"]), stop_flag)
+            if ok:
+                res = finish_outputs(hq, job, root)
+                msg = f"done{' → ' + res['version'] if res.get('version') else ''}"
+            else:
+                res = {"log_tail": tail[-12:]}
     except Exception as e:  # report every failure to HQ, never crash the worker
         msg = f"{type(e).__name__}: {e}"
     try:

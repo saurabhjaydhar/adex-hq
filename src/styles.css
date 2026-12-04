@@ -223,3 +223,21 @@ body:has(.backdrop) .toast,body:has(.cartbar) .toast{top:calc(var(--sat) + 64px)
   .kpis{margin:0 -10px;padding:0 10px 2px}
 }
 @media (min-width:1300px){ .apgrid{display:grid;grid-template-columns:1fr 1fr;gap:12px} .apgrid>.card{margin:0!important} }
+
+/* M2b · engine drafts + live states */
+.mdv{font-size:14px;line-height:1.55;overflow-wrap:anywhere}
+.mdv h3{font-size:17px;margin:4px 0 8px} .mdv h4{font-size:14.5px;margin:16px 0 6px;color:var(--lime)}
+.mdv p{margin:0 0 10px} .mdv ul,.mdv ol{margin:0 0 10px;padding-left:20px} .mdv li{margin:3px 0}
+.mdv code{font:12.5px ui-monospace,Consolas,monospace;background:var(--s2);padding:1px 5px;border-radius:5px}
+.mdv pre{font:12.5px/1.5 ui-monospace,Consolas,monospace;background:var(--s2);padding:10px 12px;border-radius:10px;white-space:pre-wrap;overflow-wrap:anywhere;margin:0 0 10px}
+.live{display:flex;align-items:center;gap:9px;margin-top:8px;font-size:13.5px;color:var(--amb)}
+.live i{width:9px;height:9px;border-radius:50%;background:var(--amb);flex:none;animation:pulse 1.4s infinite}
+.err{color:var(--red)}
+.pill.xs{font-size:10px;padding:2px 7px}
+.st .grow small .pill{margin-left:6px;vertical-align:1px}
+.st .open{margin-left:auto;flex:none}
+.mdv .tbl{overflow-x:auto;margin:0 0 12px;border:1px solid var(--line);border-radius:10px;-webkit-overflow-scrolling:touch}
+.mdv table{border-collapse:collapse;font-size:12.5px;min-width:100%}
+.mdv th,.mdv td{padding:7px 9px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line);min-width:90px;max-width:260px}
+.mdv th{background:var(--s2);font-weight:700;white-space:nowrap} .mdv tr:last-child td{border-bottom:0}
+.mdv hr{border:0;border-top:1px solid var(--line);margin:14px 0}

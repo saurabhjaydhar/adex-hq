@@ -34,8 +34,28 @@ Runs only 5 fixed job kinds on projects inside C:\content-creation; HQ Stop all 
 |---|---|---|
 | 1 | Core + agency + Growth Engine in HQ, real data | **done (3 Dec 2026)** |
 | 2a | Studio Worker: PC pulls fixed Reel Studio jobs (precheck, proofs, draft/final render → versions/vN, review pack) from the VPS HQ; Edit-done → proofs → your approval → final render → review pack | **done (3 Dec 2026)** |
-| 2b | Engine steps run by themselves; headless reel-edit sessions | next |
+| 2b | Engine steps run by themselves (drafts by headless `claude -p` on the VPS, strategy / ads / landing via the Growth Engine; account steps stay by hand until M5); approvals need your own words; headless reel-edit session on the PC up to a draft (offered when “Edit on PC” starts) → proofs → your approval → final render | **done (4 Dec 2026)** |
 | 3 | Creator Pulse admin + TraderMindX monitor | |
 | 4 | VPS deploy (HTTPS, login), PWA + phone alerts | **done (3 Dec 2026)** — https://hq.189-72-147-188.sslip.io |
 | 5 | Ad accounts connected (Meta / Google, paused + caps), live results | |
 | 6 | Selling: plans, Razorpay, customer app face, Claude API key + metering | |
+
+## Engine steps (M2b)
+| Step kind (catalog.json, 3rd field) | What happens when the step starts |
+|---|---|
+| `draft` / `draft:opus` | HQ (VPS) runs `claude -p` (sonnet / opus, adexhq's own Claude login) with `server/prompts/engine.md`, the client card, earlier steps' drafts and the GE playbooks; tools: read + web search/fetch only. The draft is saved, the step is marked done, the next step starts (an approval → Telegram "Draft ready"). |
+| `ge:<stage>` | HQ creates / reuses the client's Growth Engine product and runs the missing stages up to `<stage>`. |
+| `manual` | Needs connected ad / WhatsApp / phone accounts (M5): shows in Needs you, done by hand. |
+
+* Modes (Autopilot → Adex): **manual** = you tap “Run the engine”; **assist / autopilot** = starts by itself, once per step.
+  Failures and your own Stop are never retried by themselves (Retry button). Stop all / Adex paused holds running steps
+  (killed, back in the queue) — they restart on resume. An HQ restart re-queues a cut run.
+* Redo: open a draft → “Redo with a note”. Approval steps (name contains “approval”) need 2+ words of your own.
+* Env: `HQ_CLAUDE_CMD` (JSON list, tests), `HQ_GE_DIR` (playbooks), `HQ_ENGINE_TIMEOUT` (s, default 1800), `HQ_ENGINE_PAR` (default 2).
+* Headless edit (`edit_session`, PC Studio Worker): fixed prompt in `worker/worker.py`, `claude -p --permission-mode acceptEdits`
+  with only file tools, Reel Studio skills and `python` / `ffmpeg` / `ffprobe`; stops at a draft render; never final render,
+  posting or paid generation; assumptions → `review/hq_session_notes.md`; full trace `review/hq_session_<job>.jsonl`.
+  Offered as a Needs-you action when “Edit on PC” starts on a linked project (autopilot: runs after the cancel window), or
+  “✦ Edit with Claude” in the project's Reel Studio card. When it finishes, the Edit step is done → proofs → your approval →
+  final render → review pack.
+

@@ -1,5 +1,5 @@
 [Unit]
-Description=Adex HQ core (login, workspaces, feed, autopilot, agency) on 10.0.1.1:18797 behind Coolify Traefik
+Description=Adex HQ core (login, workspaces, feed, autopilot, agency, engine steps) on 10.0.1.1:18797 behind Coolify Traefik
 After=network-online.target docker.service adexhq-ge.service
 Wants=network-online.target
 
@@ -8,12 +8,17 @@ User=adexhq
 Group=adexhq
 WorkingDirectory=/opt/adex-hq/app
 EnvironmentFile=/etc/adex-hq.env
+# M2b: engine steps run headless `claude -p` (adexhq's own Claude login in /opt/adex-hq/home) + read GE playbooks
+Environment=HOME=/opt/adex-hq/home
+Environment=PATH=/opt/adex-hq/home/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=HQ_GE_DIR=/opt/adex-hq/ge
 ExecStart=/usr/bin/python3 -u server/hq.py serve --port 18797
 StandardOutput=append:/opt/adex-hq/data/hq.log
 StandardError=append:/opt/adex-hq/data/hq.log
 Restart=always
 RestartSec=5
-MemoryMax=600M
+MemoryMax=2G
+CPUWeight=60
 NoNewPrivileges=true
 PrivateTmp=true
 

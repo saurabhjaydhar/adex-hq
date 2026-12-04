@@ -99,6 +99,7 @@ export default function Tower() {
   const win = (d.autopilot.cancel_window_min || 15) * 60;
   const worker = d.workers?.[0];
   const activeJobs = (d.jobs ?? []).filter((j) => j.status === "running" || j.status === "queued");
+  const activeRuns = (d.runs ?? []).filter((r) => r.status === "running" || r.status === "queued");
   const feed = all ? d.feed : d.feed.slice(0, 12);
 
   const left = (
@@ -126,9 +127,14 @@ export default function Tower() {
         <Link to="/autopilot" className="kpi" style={{ color: "inherit" }}><b>{d.autopilot.cancel_window_min} min</b><small>Cancel window</small></Link>
       </div>
 
-      {activeJobs.length > 0 && <>
-        <Sec>On the PC</Sec>
-        <div className="list">{activeJobs.map((j) => (
+      {(activeJobs.length > 0 || activeRuns.length > 0) && <>
+        <Sec>Working now</Sec>
+        <div className="list">{activeRuns.map((r) => (
+          <Link key={`r${r.id}`} to={`/projects/${r.project_id}`} className="item">
+            <div className="grow"><span className="t">{r.name}</span><span className="s ellipsis">{r.title} · {r.kind.startsWith("ge:") ? "Growth Engine" : "engine draft"} · VPS</span></div>
+            <span className={`pill ${r.status === "running" ? "warn" : ""}`}>{stopped ? "held" : r.status === "running" ? "writing…" : "queued"}</span>
+          </Link>
+        ))}{activeJobs.map((j) => (
           <Link key={j.id} to={`/projects/${j.project_id}`} className="item">
             <div className="grow"><span className="t">{j.label}</span><span className="s ellipsis">{j.title} · {j.message || j.status}</span>
               <div className="pbar" style={{ marginTop: 8 }}><i style={{ width: `${j.progress}%` }} /></div></div>
