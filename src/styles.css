@@ -241,3 +241,8 @@ body:has(.backdrop) .toast,body:has(.cartbar) .toast{top:calc(var(--sat) + 64px)
 .mdv th,.mdv td{padding:7px 9px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line);min-width:90px;max-width:260px}
 .mdv th{background:var(--s2);font-weight:700;white-space:nowrap} .mdv tr:last-child td{border-bottom:0}
 .mdv hr{border:0;border-top:1px solid var(--line);margin:14px 0}
+
+/* Growth Engine: real screens grabbed from the store / site */
+.shots{display:flex;gap:8px;overflow-x:auto;margin-top:10px;padding-bottom:4px;scroll-snap-type:x mandatory}
+.shots a{flex:0 0 auto;scroll-snap-align:start}
+.shots img{height:180px;width:auto;border-radius:10px;border:1px solid var(--line);display:block;background:#0d0d10}

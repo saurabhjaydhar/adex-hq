@@ -64,6 +64,12 @@ function Detail({ slug }: { slug: string }) {
     onSuccess: () => { setStage(null); qc.invalidateQueries({ queryKey: ["ge"] }); toast("Started"); },
     onError: (e: Error) => toast(e.message),
   });
+  const grab = useMutation({
+    mutationFn: () => api(`/ge/product/${slug}/grab`, {}),
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ["ge"] }); toast("Grabbing the listing + screenshots (~30 s)"); },
+    onError: (e: Error) => toast(e.message),
+  });
+  const [redoAll, setRedoAll] = useState(false);
   const stop = useMutation({ mutationFn: () => api(`/ge/product/${slug}/stop`, {}), onSuccess: () => { qc.invalidateQueries({ queryKey: ["ge"] }); toast("Stopped"); }, onError: (e: Error) => toast(e.message) });
   const p = d.data;
   if (d.isLoading) return <div className="muted">Loading…</div>;
@@ -73,6 +79,8 @@ function Detail({ slug }: { slug: string }) {
   const next = STAGES.find(([s]) => p.stages[s] !== "done");
   const sel = stage ? STAGES.find(([s]) => s === stage) : null;
   const metaAds: any[] = ads?.meta ?? [];
+  const shots: string[] = (p.inputs ?? []).filter((x: string) => /^store\/(screenshot_|site_|icon)/.test(x) && /\.(png|jpe?g|webp)$/i.test(x));
+  const anyDone = STAGES.some(([s]) => p.stages[s] === "done");
 
   return (
     <div className="stack">
@@ -96,6 +104,15 @@ function Detail({ slug }: { slug: string }) {
             <small>0{i}</small><b>{l}</b><span className={`pill ${ST[p.stages[s]] ?? ""}`}>{STL[p.stages[s]] ?? p.stages[s]}</span>
           </button>
         ))}
+      </div>
+
+      <div className="card">
+        <div className="row"><b className="grow">Real screens · {shots.length}</b>
+          <button className="btn sm" disabled={busy || grab.isPending} onClick={() => grab.mutate()}>{shots.length ? "Grab again" : "Grab from link"}</button></div>
+        {shots.length ? <div className="shots">{shots.map((x) => (
+          <a key={x} href={`/api/gefile/p/${p.slug}/input/${x}`} target="_blank" rel="noopener"><img src={`/api/gefile/p/${p.slug}/input/${x}`} alt={x} loading="lazy" /></a>))}</div>
+          : <p className="muted xs" style={{ margin: "6px 0 0" }}>Play Store / App Store link → listing + screenshots; a website → desktop + phone snapshots. The next run grabs them by itself.</p>}
+        {shots.length > 0 && anyDone && !busy && <button className="btn block" style={{ marginTop: 10 }} onClick={() => setRedoAll(true)}>Redo all 7 stages with these screens</button>}
       </div>
 
       {k && (
@@ -148,6 +165,11 @@ function Detail({ slug }: { slug: string }) {
           {metaAds.length > 5 && <button className="btn ghost block" onClick={() => setAllAds(!allAds)}>{allAds ? "Show less" : `Show all ${metaAds.length}`}</button>}
         </div>
       )}
+
+      <Sheet open={redoAll} onClose={() => setRedoAll(false)} title="Redo all 7 stages?">
+        <p className="muted sm" style={{ marginTop: 0 }}>Brief → leads are written again from the real listing + screens (~25–40 min, Claude plan, no spend). The current files move to versions/ (never lost).</p>
+        <button className="btn pri block" disabled={run.isPending} onClick={() => { run.mutate({ stage: "all", force: true }); setRedoAll(false); }}>Redo all</button>
+      </Sheet>
 
       <Sheet open={!!sel} onClose={() => setStage(null)} title={sel ? `${sel[1]} · ${STL[p.stages[sel[0]]] ?? p.stages[sel[0]]}` : ""}>
         {sel && <>

@@ -1263,7 +1263,7 @@ class H(BaseHTTPRequestHandler):
         return self.send(200, f.read_bytes(), mimetypes.guess_type(f.name)[0] or "application/octet-stream")
 
     def ge_raw(self, path):
-        if not re.fullmatch(r"/(report/[a-z0-9-]+|p/[a-z0-9-]+/out/[\w./-]+)", path) or ".." in path:
+        if not re.fullmatch(r"/(report/[a-z0-9-]+|p/[a-z0-9-]+/out/[\w./-]+|p/[a-z0-9-]+/input/store/[\w.-]+)", path) or ".." in path:
             return self.send(404, {"error": "not found"})
         try:
             with urllib.request.urlopen(GE_URL + path, timeout=15) as r:
