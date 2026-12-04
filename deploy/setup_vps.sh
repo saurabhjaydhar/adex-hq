@@ -34,6 +34,21 @@ if [ ! -x "$BASE/home/.local/bin/claude" ]; then
     echo "!! Claude Code install failed — Growth Engine stages will not run until it is installed"
 fi
 
+# Headless browser for Growth Engine website snapshots (grab.py). Saurabh OK'd 4 Dec 2026.
+# Debian: apt "chromium". Ubuntu's chromium is a snap (bad under systemd) → Google's official Chrome .deb instead.
+if ! command -v chromium >/dev/null && ! command -v google-chrome >/dev/null && ! command -v google-chrome-stable >/dev/null; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq || true
+  if apt-cache policy chromium 2>/dev/null | grep -q 'Candidate: [0-9]' && ! grep -qi ubuntu /etc/os-release; then
+    apt-get install -y -qq chromium fonts-noto-core || echo "!! chromium install failed — website snapshots off"
+  else
+    curl -fsSL -o /tmp/google-chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb && \
+      apt-get install -y -qq /tmp/google-chrome.deb fonts-noto-core || echo "!! Chrome install failed — website snapshots off"
+    rm -f /tmp/google-chrome.deb
+  fi
+fi
+fc-list :lang=hi | grep -q . || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq fonts-noto-core || true  # Hindi pages
+
 chown -R adexhq:adexhq "$BASE"
 chmod 700 "$BASE/data" "$BASE/backups"
 sudo -u adexhq env TZ=Asia/Kolkata HQ_DB="$BASE/data/hq.sqlite" python3 "$BASE/app/server/hq.py" init
