@@ -23,7 +23,7 @@ BASE = "/opt/adex-hq"
 URL = "https://hq.189-72-147-188.sslip.io"
 HQ = Path(__file__).resolve().parent.parent
 GE = HQ.parent / "growth-engine"
-GE_CODE = ["ge.py", "geweb.py", "README.md", "CLAUDE.md"]
+GE_DOCS = ["README.md", "CLAUDE.md"]
 GE_DIRS = ["dashboard", "prompts", "playbooks", "templates", "docs"]
 
 
@@ -52,8 +52,24 @@ def tree(root, sub, arc_prefix="", skip=()):
     return out
 
 
+def app_files():
+    """HQ server code: everything in server/ except tests (hq.py reads server/prompts/engine.md at run time)."""
+    return tree(HQ, "server", skip=("/test_",)) + tree(HQ, "dist") + tree(HQ, "deploy")
+
+
+def ge_files(with_data=False):
+    """Growth Engine code: EVERY top-level .py (ge.py imports grab.py — a fixed list missed it, 4–18 Dec crash loop)."""
+    files = [(p.name, p) for p in sorted(GE.glob("*.py"))]
+    files += [(n, GE / n) for n in GE_DOCS if (GE / n).exists()]
+    for d in GE_DIRS:
+        files += tree(GE, d)
+    if with_data:
+        files += tree(GE, "products", skip=("/versions/", "run.log"))
+    return files
+
+
 def checks():
-    r = subprocess.run([sys.executable, "-m", "unittest", "server/test_hq.py"], cwd=HQ)
+    r = subprocess.run([sys.executable, "-m", "unittest", "server/test_hq.py", "deploy/test_deploy.py"], cwd=HQ)
     if r.returncode:
         sys.exit("HQ tests failed: nothing deployed.")
     r = subprocess.run("npm run build", cwd=HQ, shell=True)
@@ -64,13 +80,7 @@ def checks():
 def deploy(setup=False, with_data=False, skip_checks=False):
     if not skip_checks:
         checks()
-    app = [(f"server/{n}", HQ / "server" / n) for n in ("hq.py", "backup.py", "catalog.json")]
-    app += tree(HQ, "dist") + tree(HQ, "deploy")
-    ge = [(n, GE / n) for n in GE_CODE if (GE / n).exists()]
-    for d in GE_DIRS:
-        ge += tree(GE, d)
-    if with_data:
-        ge += tree(GE, "products", skip=("/versions/", "run.log"))
+    app, ge = app_files(), ge_files(with_data)
     ssh(f"mkdir -p {BASE}/app {BASE}/ge && rm -rf {BASE}/app/dist && tar --no-same-owner -x -C {BASE}/app",
         data=tar(app))
     ssh(f"tar --no-same-owner -x -C {BASE}/ge && (id adexhq >/dev/null 2>&1 && chown -R adexhq:adexhq {BASE} || true)",
@@ -79,7 +89,28 @@ def deploy(setup=False, with_data=False, skip_checks=False):
     if setup:
         print(ssh(f"bash {BASE}/app/deploy/setup_vps.sh", timeout=900))
     else:
-        print(ssh("systemctl restart adexhq-ge adexhq; sleep 2; systemctl is-active adexhq adexhq-ge; true"))
+        print(ssh("systemctl restart adexhq-ge adexhq; true"))
+    stay_up()
+
+
+STAY_UP = ("a=$(systemctl show -p InvocationID --value {u}); sleep 15; "
+           "b=$(systemctl show -p InvocationID --value {u}); s=$(systemctl is-active {u}); "
+           "if [ \"$s\" = active ] && [ \"$a\" = \"$b\" ]; then echo \"{u} up\"; else echo \"{u} NOT UP ($s)\"; exit 1; fi")
+
+
+def stay_up():
+    """A unit with Restart=always looks 'active' between crashes — check it is still the SAME run 15 s later
+    (longer than RestartSec=10), else show the log and fail the deploy."""
+    bad = []
+    for unit in ("adexhq", "adexhq-ge"):
+        r = subprocess.run(["ssh", "-o", "BatchMode=yes", HOST, STAY_UP.format(u=unit)], capture_output=True, text=True)
+        print(r.stdout.strip())
+        if r.returncode:
+            bad.append(unit)
+    if bad:
+        log = "hq.log" if bad[0] == "adexhq" else "ge.log"
+        print(ssh(f"tail -n 20 {BASE}/data/{log}", check=False))
+        sys.exit(f"deploy shipped but {', '.join(bad)} keeps crashing — see log above.")
 
 
 def status():
