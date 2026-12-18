@@ -55,6 +55,9 @@ export default function App() {
   const tmr = useRef(0);
   const toast = (t: string) => { setMsg(t); window.clearTimeout(tmr.current); tmr.current = window.setTimeout(() => setMsg(""), 2800); };
   const [confirmEl, ask, cancelAsk] = useConfirm();
+  const loggedOut = me.error instanceof ApiError && me.error.status === 401;
+  // close an open confirm sheet on logout — in an effect: setState during render looped (React #301, blank login page)
+  useEffect(() => { if (loggedOut) cancelAsk(); }, [loggedOut, cancelAsk]);
   const stopAll = useMutation({
     mutationFn: (stopped: boolean) => api("/autopilot", { stopped }),
     onSuccess: (_d, stopped) => { qc.invalidateQueries(); toast(stopped ? "Everything stopped. Nothing runs until you resume." : "Autopilot resumed"); },
@@ -62,7 +65,7 @@ export default function App() {
   });
 
   if (me.isLoading) return <div className="login muted">Loading…</div>;
-  if (me.error instanceof ApiError && me.error.status === 401) { cancelAsk(); return <Login onDone={() => qc.invalidateQueries({ queryKey: ["me"] })} />; }
+  if (loggedOut) { return <Login onDone={() => qc.invalidateQueries({ queryKey: ["me"] })} />; }
   if (me.error && !me.data) return <div className="login"><div className="card"><b>HQ is not reachable</b><p className="muted sm">Check your connection and reload.</p></div></div>;
   const m = me.data!;
   const mod = (id: string) => m.modules.find((x) => x.id === id);
